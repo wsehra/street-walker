@@ -1,0 +1,815 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1f6feb">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Street Walker">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="manifest" href="manifest.webmanifest">
+<title>Street Walker</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;font:15px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#1d2330;-webkit-text-size-adjust:100%}
+#app{display:flex;height:100%}
+#panel{width:350px;max-width:100%;overflow-y:auto;padding:12px 14px;background:#f6f7f9;border-right:1px solid #d5d9e0;z-index:2}
+#map{flex:1;position:relative;min-width:0;min-height:0}
+h1{font-size:18px;margin:0 0 6px}
+h2{font-size:12px;text-transform:uppercase;letter-spacing:.05em;color:#5b6577;margin:14px 0 6px}
+button{font:inherit;padding:9px 12px;border:1px solid #b9c0cc;border-radius:8px;background:#fff;cursor:pointer;touch-action:manipulation}
+button.primary{background:#1f6feb;color:#fff;border-color:#1f6feb;font-weight:600}
+button.danger{color:#a40e1a}
+button:disabled{opacity:.5;cursor:default}
+input[type=text]{font:inherit;padding:8px;border:1px solid #b9c0cc;border-radius:8px;width:100%}
+.row{display:flex;gap:6px;margin-bottom:6px;align-items:center}
+.row>*{flex:1}
+.row>.fixed{flex:none}
+label.chk{display:block;margin:4px 0}
+.status{margin-top:8px;padding:8px;background:#fff;border:1px solid #d5d9e0;border-radius:8px;white-space:pre-wrap}
+.status.err{border-color:#d1242f;color:#a40e1a}
+.stat{display:flex;justify-content:space-between;padding:2px 0;border-bottom:1px dotted #d5d9e0}
+.small{font-size:12px;color:#5b6577}
+.card{background:#fff;border:1px solid #d5d9e0;border-radius:10px;margin:8px 0;padding:10px}
+.card.today{border-color:#1f6feb;box-shadow:0 0 0 2px #cfe0ff}
+.card .name{font-weight:700;font-size:16px}
+.badge{display:inline-block;background:#1f6feb;color:#fff;border-radius:99px;font-size:11px;padding:1px 8px;margin-left:6px;vertical-align:middle}
+.bar{height:8px;background:#e3e7ee;border-radius:99px;overflow:hidden;margin:6px 0}
+.bar>i{display:block;height:100%;background:#18a957}
+.chips{display:flex;gap:4px;flex-wrap:wrap;margin:4px 0}
+.chips button{padding:4px 9px;font-size:13px}
+.cur{font-size:20px;font-weight:700;line-height:1.2}
+.big button{padding:12px 8px;font-weight:600}
+#lasso{position:absolute;inset:0;z-index:1000;display:none;cursor:crosshair;touch-action:none}
+#toast{position:absolute;left:50%;top:10px;transform:translateX(-50%);z-index:1200;background:#1d2330;color:#fff;border-radius:8px;padding:8px 12px;max-width:90%;display:none;text-align:center}
+.startpin{width:18px;height:18px;border-radius:50%;background:#18a957;border:3px solid #fff;box-shadow:0 0 0 2px #18a957}
+.gpsdot{width:16px;height:16px;border-radius:50%;background:#1f6feb;border:3px solid #fff;box-shadow:0 0 0 2px #1f6feb}
+.plabel{background:rgba(255,255,255,.85);border:0;box-shadow:none;font-weight:700;color:#374151}
+@media (max-width:700px){
+ #app{flex-direction:column-reverse}
+ #panel{width:100%;height:auto;max-height:52%;border-right:0;border-top:1px solid #d5d9e0;border-radius:12px 12px 0 0;padding-bottom:max(12px,env(safe-area-inset-bottom))}
+}
+</style>
+</head>
+<body>
+<div id="app">
+ <aside id="panel"></aside>
+ <div id="map"><canvas id="lasso"></canvas><div id="toast"></div></div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>
+// ==ENGINE START==
+const ENGINE = (function(){
+  const R_EARTH = 6371008.8, D2R = Math.PI/180;
+
+  function hav(a, b){
+    const dLat=(b[0]-a[0])*D2R, dLon=(b[1]-a[1])*D2R;
+    const s=Math.sin(dLat/2)**2+Math.cos(a[0]*D2R)*Math.cos(b[0]*D2R)*Math.sin(dLon/2)**2;
+    return 2*R_EARTH*Math.asin(Math.min(1, Math.sqrt(s)));
+  }
+  function bearing(a, b){
+    const dl=(b[1]-a[1])*D2R;
+    const y=Math.sin(dl)*Math.cos(b[0]*D2R);
+    const x=Math.cos(a[0]*D2R)*Math.sin(b[0]*D2R)-Math.sin(a[0]*D2R)*Math.cos(b[0]*D2R)*Math.cos(dl);
+    return (Math.atan2(y,x)/D2R+360)%360;
+  }
+  function pointInPoly(lat, lon, poly){
+    let inside=false;
+    for(let i=0,j=poly.length-1;i<poly.length;j=i++){
+      const yi=poly[i][0], xi=poly[i][1], yj=poly[j][0], xj=poly[j][1];
+      if(((yi>lat)!==(yj>lat)) && (lon < (xj-xi)*(lat-yi)/(yj-yi)+xi)) inside=!inside;
+    }
+    return inside;
+  }
+  function areaKm2(poly){
+    const lat0=poly.reduce((s,p)=>s+p[0],0)/poly.length;
+    const kx=111320*Math.cos(lat0*D2R), ky=110540;
+    let a=0;
+    for(let i=0,j=poly.length-1;i<poly.length;j=i++){
+      a+=(poly[j][1]*kx)*(poly[i][0]*ky)-(poly[i][1]*kx)*(poly[j][0]*ky);
+    }
+    return Math.abs(a)/2/1e6;
+  }
+
+  function dp(xy, tol){
+    const n=xy.length, keep=new Uint8Array(n); keep[0]=1; keep[n-1]=1;
+    const st=[[0,n-1]];
+    while(st.length){
+      const [a,b]=st.pop(); let md=0, mi=-1;
+      const ax=xy[a][0], ay=xy[a][1], dx=xy[b][0]-ax, dy=xy[b][1]-ay, L=dx*dx+dy*dy;
+      for(let i=a+1;i<b;i++){
+        let t=L?(((xy[i][0]-ax)*dx+(xy[i][1]-ay)*dy)/L):0; t=Math.max(0,Math.min(1,t));
+        const d=Math.hypot(ax+t*dx-xy[i][0], ay+t*dy-xy[i][1]);
+        if(d>md){md=d;mi=i;}
+      }
+      if(md>tol && mi>0){keep[mi]=1; st.push([a,mi],[mi,b]);}
+    }
+    const out=[]; for(let i=0;i<n;i++) if(keep[i]) out.push(i);
+    return out;
+  }
+  function simplifyPoly(pts, maxPts){
+    if(pts.length<=maxPts) return pts.slice();
+    const lat0=pts.reduce((s,p)=>s+p[0],0)/pts.length;
+    const kx=111320*Math.cos(lat0*D2R), ky=110540;
+    const xy=pts.map(p=>[p[1]*kx,p[0]*ky]);
+    let tol=2;
+    for(;;){
+      const keep=dp(xy,tol);
+      if(keep.length<=maxPts || tol>5000) return keep.map(i=>pts[i]);
+      tol*=1.4;
+    }
+  }
+
+  function buildQuery(poly, opts){
+    const t=[];
+    if(opts.resi) t.push('residential','living_street','unclassified','road');
+    if(opts.main) t.push('primary','secondary','tertiary');
+    if(opts.serv) t.push('service');
+    if(opts.foot) t.push('pedestrian','footway','path');
+    if(!t.length) throw new Error('Pick at least one street type.');
+    const p=poly.map(q=>q[0].toFixed(6)+' '+q[1].toFixed(6)).join(' ');
+    return '[out:json][timeout:180];way["highway"~"^('+t.join('|')+')$"]'
+      +'["access"!~"^(private|no)$"]["foot"!~"^no$"]'
+      +'["footway"!~"^(sidewalk|crossing)$"]["service"!~"^(driveway|parking_aisle|drive-through)$"]'
+      +'(poly:"'+p+'");out geom;';
+  }
+
+  function buildGraph(osm, poly){
+    const idx=new Map(), lat=[], lon=[], ins=[], edges=[], seen=new Set();
+    const nodeOf=(id,la,lo)=>{
+      let i=idx.get(id);
+      if(i===undefined){i=lat.length; idx.set(id,i); lat.push(la); lon.push(lo); ins.push(pointInPoly(la,lo,poly));}
+      return i;
+    };
+    for(const el of osm.elements){
+      if(el.type!=='way'||!el.geometry||!el.nodes) continue;
+      const tags=el.tags||{};
+      const name=tags.name||tags.ref||('unnamed '+(tags.highway||'way'));
+      let prev=-1;
+      for(let k=0;k<el.nodes.length;k++){
+        const g=el.geometry[k];
+        if(!g){prev=-1;continue;}
+        const i=nodeOf(el.nodes[k],g.lat,g.lon);
+        if(prev>=0 && prev!==i){
+          const key=prev<i?prev+'_'+i:i+'_'+prev;
+          if(!seen.has(key)){
+            seen.add(key);
+            edges.push({u:prev,v:i,len:hav([lat[prev],lon[prev]],[lat[i],lon[i]]),name:name,req:ins[prev]&&ins[i]});
+          }
+        }
+        prev=i;
+      }
+    }
+    return {lat:lat,lon:lon,edges:edges};
+  }
+
+  class MinHeap{
+    constructor(){this.k=[];this.v=[];}
+    get size(){return this.k.length;}
+    push(key,val){
+      const k=this.k,v=this.v; let i=k.length; k.push(key); v.push(val);
+      while(i>0){const p=(i-1)>>1; if(k[p]<=key)break; k[i]=k[p]; v[i]=v[p]; i=p;}
+      k[i]=key; v[i]=val;
+    }
+    pop(){
+      const k=this.k,v=this.v, topK=k[0], topV=v[0], lk=k.pop(), lv=v.pop(), n=k.length;
+      if(n>0){
+        let i=0;
+        for(;;){
+          let c=2*i+1; if(c>=n)break;
+          if(c+1<n && k[c+1]<k[c]) c++;
+          if(k[c]>=lk)break;
+          k[i]=k[c]; v[i]=v[c]; i=c;
+        }
+        k[i]=lk; v[i]=lv;
+      }
+      return [topK,topV];
+    }
+  }
+
+  // Make every required street one connected network. Gaps between separate
+  // pieces are bridged by the shortest mapped path (which may leave the circled
+  // area), or by a straight jump if the map has no path at all.
+  function connect(G){
+    const n=G.lat.length, E=G.edges;
+    const deg=new Int32Array(n+1);
+    for(const e of E){deg[e.u+1]++;deg[e.v+1]++;}
+    for(let i=0;i<n;i++) deg[i+1]+=deg[i];
+    const adj=new Int32Array(deg[n]), fill=deg.slice(0,n);
+    E.forEach((e,i)=>{adj[fill[e.u]++]=i; adj[fill[e.v]++]=i;});
+    const par=new Int32Array(n); for(let i=0;i<n;i++) par[i]=i;
+    const find=x=>{while(par[x]!==x){par[x]=par[par[x]];x=par[x];}return x;};
+    const uni=(a,b)=>{a=find(a);b=find(b);if(a!==b)par[a]=b;};
+    const hasReq=new Uint8Array(n);
+    for(const e of E) if(e.req){hasReq[e.u]=1;hasReq[e.v]=1;uni(e.u,e.v);}
+    const info={connectorM:0,gaps:0,joins:0};
+    for(let guard=0;guard<100000;guard++){
+      const groups=new Map();
+      for(let i=0;i<n;i++) if(hasReq[i]){const r=find(i); let g=groups.get(r); if(!g){g=[];groups.set(r,g);} g.push(i);}
+      if(groups.size<=1) break;
+      let mainR=-1, best=-1;
+      for(const [r,g] of groups) if(g.length>best){best=g.length;mainR=r;}
+      const dist=new Float64Array(n).fill(Infinity), pe=new Int32Array(n).fill(-1);
+      const heap=new MinHeap();
+      for(const s of groups.get(mainR)){dist[s]=0;heap.push(0,s);}
+      let target=-1;
+      while(heap.size){
+        const [d,u]=heap.pop();
+        if(d>dist[u]) continue;
+        if(hasReq[u] && find(u)!==mainR){target=u;break;}
+        for(let k=deg[u];k<deg[u+1];k++){
+          const ei=adj[k], e=E[ei], w=e.u===u?e.v:e.u, nd=d+e.len;
+          if(nd<dist[w]){dist[w]=nd;pe[w]=ei;heap.push(nd,w);}
+        }
+      }
+      if(target>=0){
+        let x=target;
+        while(pe[x]>=0){
+          const e=E[pe[x]];
+          if(!e.req){e.req=true;info.connectorM+=e.len;}
+          hasReq[e.u]=1;hasReq[e.v]=1;uni(e.u,e.v);
+          x=(e.u===x)?e.v:e.u;
+        }
+        info.joins++;
+      } else {
+        const A=groups.get(mainR); const O=[];
+        for(const [r,g] of groups) if(r!==mainR) for(const x of g) O.push(x);
+        const sa=Math.max(1,Math.floor(A.length/500)), so=Math.max(1,Math.floor(O.length/2000));
+        let bd=Infinity,ba=-1,bo=-1;
+        for(let i=0;i<A.length;i+=sa) for(let j=0;j<O.length;j+=so){
+          const d=hav([G.lat[A[i]],G.lon[A[i]]],[G.lat[O[j]],G.lon[O[j]]]);
+          if(d<bd){bd=d;ba=A[i];bo=O[j];}
+        }
+        E.push({u:ba,v:bo,len:bd,name:'(jump, no mapped path)',req:true,gap:true});
+        hasReq[ba]=1;hasReq[bo]=1;uni(ba,bo);
+        info.gaps++; info.connectorM+=bd;
+      }
+    }
+    return info;
+  }
+
+  // Walk each required street once in each direction. Doubling every street
+  // gives every junction equal in and out arcs, so one closed walk using every
+  // arc exactly once always exists (Euler circuit). Its length is exactly 2x the
+  // street length, which is the minimum possible.
+  function planRoute(G, startLat, startLon){
+    const n=G.lat.length, E=G.edges;
+    const req=[]; E.forEach((e,i)=>{if(e.req)req.push(i);});
+    if(!req.length) throw new Error('No streets found inside the circled area.');
+    const nArc=req.length*2;
+    const from=new Int32Array(nArc), to=new Int32Array(nArc), bear=new Float32Array(nArc), eid=new Int32Array(nArc);
+    req.forEach((ei,k)=>{
+      const e=E[ei], a=[G.lat[e.u],G.lon[e.u]], b=[G.lat[e.v],G.lon[e.v]];
+      from[2*k]=e.u;to[2*k]=e.v;bear[2*k]=bearing(a,b);eid[2*k]=ei;
+      from[2*k+1]=e.v;to[2*k+1]=e.u;bear[2*k+1]=bearing(b,a);eid[2*k+1]=ei;
+    });
+    const off=new Int32Array(n+1);
+    for(let a=0;a<nArc;a++) off[from[a]+1]++;
+    for(let i=0;i<n;i++) off[i+1]+=off[i];
+    const outArc=new Int32Array(nArc), fill=off.slice(0,n);
+    for(let a=0;a<nArc;a++) outArc[fill[from[a]]++]=a;
+    let startNode=-1, bd=Infinity;
+    for(let a=0;a<nArc;a++){
+      const v=from[a], d=Math.abs(G.lat[v]-startLat)+Math.abs(G.lon[v]-startLon)*Math.cos(startLat*D2R);
+      if(d<bd){bd=d;startNode=v;}
+    }
+    const used=new Uint8Array(nArc);
+    const stN=[startNode], stA=[-1], circuit=[];
+    while(stN.length){
+      const v=stN[stN.length-1], inA=stA[stA.length-1];
+      let best=-1, bs=-1e9;
+      for(let k=off[v];k<off[v+1];k++){
+        const a=outArc[k]; if(used[a]) continue;
+        let s=0;
+        if(inA>=0){
+          if((a^1)===inA) s=-1000;
+          else s=((bear[a]-bear[inA]+540)%360)-180; // positive = turn right
+        }
+        if(s>bs){bs=s;best=a;}
+      }
+      if(best<0){stN.pop();stA.pop(); if(inA>=0) circuit.push(inA);}
+      else {used[best]=1; stN.push(to[best]); stA.push(best);}
+    }
+    circuit.reverse();
+    return {arcs:circuit, from:from, to:to, eid:eid, nArc:nArc, startNode:startNode, ok:circuit.length===nArc};
+  }
+
+  // Compact, storable form of a finished route. Arc number a means: street piece (a>>1),
+  // walked forward if (a&1)==0 and backward if 1. The list order IS the walk order.
+  function pack(G, R){
+    const E=G.edges, remap=new Map(), lat=[], lon=[], names=[], nameIdx=new Map(), edges=[];
+    const nm=v=>{let i=remap.get(v); if(i===undefined){i=lat.length; remap.set(v,i); lat.push(+G.lat[v].toFixed(6)); lon.push(+G.lon[v].toFixed(6));} return i;};
+    for(let k=0;k<R.nArc/2;k++){
+      const e=E[R.eid[2*k]];
+      let ni=nameIdx.get(e.name); if(ni===undefined){ni=names.length;nameIdx.set(e.name,ni);names.push(e.name);}
+      edges.push([nm(e.u),nm(e.v),Math.round(e.len*10)/10,ni]);
+    }
+    return {lat:lat,lon:lon,edges:edges,names:names,arcs:Array.from(R.arcs)};
+  }
+  function unpack(pk){
+    const N=pk.arcs.length, from=new Int32Array(N), to=new Int32Array(N), len=new Float64Array(N), nm=new Int32Array(N), cum=new Float64Array(N+1);
+    for(let i=0;i<N;i++){
+      const a=pk.arcs[i], e=pk.edges[a>>1], d=a&1;
+      from[i]=d?e[1]:e[0]; to[i]=d?e[0]:e[1]; len[i]=e[2]; nm[i]=e[3]; cum[i+1]=cum[i]+len[i];
+    }
+    const stepStart=[]; for(let i=0;i<N;i++) if(i===0||nm[i]!==nm[i-1]) stepStart.push(i);
+    return {N:N,from:from,to:to,len:len,nm:nm,cum:cum,lat:pk.lat,lon:pk.lon,names:pk.names,stepStart:stepStart};
+  }
+  function stepIdx(M,p){
+    if(p>=M.N) return M.stepStart.length-1;
+    let lo=0, hi=M.stepStart.length-1;
+    while(lo<hi){const mid=(lo+hi+1)>>1; if(M.stepStart[mid]<=p) lo=mid; else hi=mid-1;}
+    return lo;
+  }
+  const stepEnd=(M,si)=>si+1<M.stepStart.length?M.stepStart[si+1]:M.N;
+
+  function mdist(lat1,lon1,lat2,lon2){
+    const kx=111320*Math.cos(lat1*D2R), dx=(lon2-lon1)*kx, dy=(lat2-lat1)*110540;
+    return Math.sqrt(dx*dx+dy*dy);
+  }
+  function segDist(M,j,lat,lon){
+    const a=M.from[j], b=M.to[j], kx=111320*Math.cos(lat*D2R);
+    const ax=(M.lon[a]-lon)*kx, ay=(M.lat[a]-lat)*110540, bx=(M.lon[b]-lon)*kx, by=(M.lat[b]-lat)*110540;
+    const dx=bx-ax, dy=by-ay, L=dx*dx+dy*dy;
+    let t=L?(-(ax*dx+ay*dy)/L):0; t=Math.max(0,Math.min(1,t));
+    return Math.hypot(ax+t*dx, ay+t*dy);
+  }
+  // GPS tick: how far along the route are you? Moves forward only, when you reach the end of the current piece.
+  function advance(M,p,lat,lon,acc){
+    const arrive=Math.max(15,Math.min(acc||0,40));
+    for(let g=0; p<M.N && g<60; g++){
+      const e=M.to[p];
+      if(mdist(lat,lon,M.lat[e],M.lon[e])<=arrive) p++; else break;
+    }
+    return p;
+  }
+  // If you are clearly not on the current piece but are on a piece a little further on, say which one.
+  // The caller should only act on it when two fixes in a row agree.
+  function skipCandidate(M,p,lat,lon,acc){
+    const thr=Math.max(25,Math.min(acc||0,60));
+    if(p>=M.N || segDist(M,p,lat,lon)<=thr) return -1;
+    const hi=Math.min(M.N,p+12);
+    for(let j=p+1;j<hi;j++) if(segDist(M,j,lat,lon)<=thr) return j;
+    return -1;
+  }
+  // Tap on the map: which pass of which street? Prefers the one closest in the walk to where you are now.
+  function nearestArc(M,p,lat,lon,maxM){
+    let min=Infinity; const d=new Float64Array(M.N);
+    for(let j=0;j<M.N;j++){const x=segDist(M,j,lat,lon); d[j]=x; if(x<min)min=x;}
+    if(min>maxM) return -1;
+    let best=-1, bd=Infinity;
+    for(let j=0;j<M.N;j++) if(d[j]<=min+8 && Math.abs(j-p)<bd){bd=Math.abs(j-p);best=j;}
+    return best;
+  }
+
+  return {hav,bearing,pointInPoly,areaKm2,simplifyPoly,buildQuery,buildGraph,connect,planRoute,pack,unpack,stepIdx,stepEnd,mdist,segDist,advance,skipCandidate,nearestArc};
+})();
+// ==ENGINE END==
+</script>
+
+<script>
+(function(){
+  const $=id=>document.getElementById(id);
+  function h(tag,props){
+    const e=document.createElement(tag);
+    if(props) for(const k in props){
+      const v=props[k];
+      if(k==='class') e.className=v;
+      else if(k==='style') e.style.cssText=v;
+      else if(k.slice(0,2)==='on') e[k]=v;
+      else if(k==='value') e.value=v;
+      else if(k==='checked') e.checked=v;
+      else if(v!==false && v!=null) e.setAttribute(k,v);
+    }
+    for(let i=2;i<arguments.length;i++){
+      const kids=[].concat(arguments[i]);
+      for(const c of kids){ if(c==null||c===false) continue; e.append(c.nodeType?c:document.createTextNode(String(c))); }
+    }
+    return e;
+  }
+  const fmtKm=m=>(m/1000).toFixed(m<10000?2:1)+' km';
+  const DAYS=['Monday','Tuesday','Wednesday','Thursday','Friday','Saturday','Sunday'];
+  const todayName=()=>DAYS[(new Date().getDay()+6)%7];
+  const fmtDate=iso=>iso?new Date(iso).toLocaleDateString('en-GB',{day:'numeric',month:'short',year:'numeric'}):'never';
+  let toastT=null;
+  function toast(t,ms){const e=$('toast'); e.textContent=t; e.style.display='block'; clearTimeout(toastT); toastT=setTimeout(()=>{e.style.display='none';},ms||3500);}
+
+  // ---------- storage (IndexedDB: survives closing the browser; backup file is the safety net)
+  let _db=null;
+  function openDB(){
+    if(_db) return _db;
+    _db=new Promise((res,rej)=>{
+      if(!window.indexedDB){rej(new Error('This browser cannot save data (private mode?).'));return;}
+      const r=indexedDB.open('streetwalker',1);
+      r.onupgradeneeded=()=>{const d=r.result; d.createObjectStore('areas',{keyPath:'id'}); d.createObjectStore('graphs',{keyPath:'id'});};
+      r.onsuccess=()=>res(r.result); r.onerror=()=>rej(r.error);
+    });
+    return _db;
+  }
+  async function tx(store,mode,fn){
+    const d=await openDB();
+    return new Promise((res,rej)=>{
+      const t=d.transaction(store,mode), r=fn(t.objectStore(store));
+      t.oncomplete=()=>res(r&&r.result); t.onerror=()=>rej(t.error); t.onabort=()=>rej(t.error);
+    });
+  }
+  const dbGet=(s,k)=>tx(s,'readonly',st=>st.get(k));
+  const dbPut=(s,o)=>tx(s,'readwrite',st=>st.put(o));
+  const dbDel=(s,k)=>tx(s,'readwrite',st=>st.delete(k));
+  const dbAll=s=>tx(s,'readonly',st=>st.getAll());
+
+  // ---------- map
+  const map=L.map('map',{preferCanvas:true,zoomControl:true}).setView([51.48,0.33],13);
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'&copy; OpenStreetMap contributors'}).addTo(map);
+  const ml=L.layerGroup().addTo(map);       // layers of the current view
+  const faint=L.layerGroup().addTo(map);    // outlines of saved areas
+  let view='home', W=null, draft=null;
+  const pad=()=>({padding:[24,24]});
+  function relayout(){setTimeout(()=>map.invalidateSize(),50);}
+  function setPanel(){ const p=$('panel'); const kids=[].concat.apply([],[].slice.call(arguments)).filter(Boolean); p.replaceChildren.apply(p,kids); p.scrollTop=0; relayout(); }
+
+  function drawSavedOutlines(skipId){
+    faint.clearLayers();
+    return dbAll('areas').then(list=>{
+      list.forEach(a=>{ if(a.id===skipId) return;
+        L.polygon(a.poly,{color:'#6b7280',weight:1.5,fillOpacity:.05,interactive:false}).bindTooltip(a.name,{permanent:true,direction:'center',className:'plabel'}).addTo(faint);
+      });
+      return list;
+    });
+  }
+
+  // ---------- HOME
+  async function showHome(){
+    leaveWalk(); view='home'; ml.clearLayers(); draft=null; map.off('click',onTap);
+    let list=[];
+    try{ list=await drawSavedOutlines(); }catch(e){ setPanel(h('h1',null,'Street Walker'),h('div',{class:'status err'},e.message)); return; }
+    const td=todayName().slice(0,3).toLowerCase();
+    list.sort((a,b)=>{const ta=a.name.toLowerCase().startsWith(td)?0:1, tb=b.name.toLowerCase().startsWith(td)?0:1; return ta-tb||a.name.localeCompare(b.name);});
+    const cards=list.map(a=>{
+      const isToday=a.name.toLowerCase().startsWith(td);
+      const pct=a.N?Math.round(100*a.p/a.N):0, doneM=a.totalM*(a.N?a.p/a.N:0);
+      const fin=a.N&&a.p>=a.N;
+      return h('div',{class:'card'+(isToday?' today':'')},
+        h('div',{class:'name'},a.name,isToday?h('span',{class:'badge'},'TODAY'):null),
+        h('div',{class:'bar'},h('i',{style:'width:'+pct+'%'})),
+        h('div',{class:'small'},pct+'% done, '+fmtKm(a.totalM-doneM)+' to go of '+fmtKm(a.totalM)+'. '+a.nStreets+' streets. Last walked: '+fmtDate(a.lastWalked)),
+        h('div',{class:'row',style:'margin-top:8px'},
+          h('button',{class:'primary',onclick:()=>openWalk(a.id)},fin?'Finished (open)':(a.p>0?'Resume':'Start')),
+          h('button',{class:'fixed',onclick:()=>renameArea(a)},'Rename'),
+          h('button',{class:'fixed',onclick:()=>restart(a)},'Start over'),
+          h('button',{class:'fixed danger',onclick:()=>delArea(a)},'Delete')));
+    });
+    setPanel(
+      h('h1',null,'Street Walker'),
+      h('div',{class:'small'},'Today is '+todayName()+'. Your saved areas keep your exact place in the route, so you can stop anywhere and carry on next time.'),
+      h('div',{class:'row',style:'margin-top:8px'},h('button',{class:'primary',onclick:showNew},'+ New area')),
+      cards.length?cards:h('div',{class:'status'},'No areas yet. Press New area, circle one, plan it and save it.'),
+      h('h2',null,'Backup'),
+      h('div',{class:'small'},'Saved areas live in this browser on this device. Download a backup now and then (and to move areas between phone and computer).'),
+      h('div',{class:'row',style:'margin-top:6px'},
+        h('button',{onclick:exportAll},'Download backup'),
+        h('button',{onclick:()=>$('imp').click()},'Restore backup')),
+      h('input',{type:'file',id:'imp',accept:'.json,application/json',style:'display:none',onchange:e=>importAll(e.target.files[0])}));
+    if(list.length){ const b=L.latLngBounds([]); list.forEach(a=>a.poly.forEach(p=>b.extend(p))); map.fitBounds(b,pad()); }
+  }
+  async function renameArea(a){
+    const n=prompt('New name',a.name); if(!n||!n.trim()) return;
+    a.name=n.trim(); await dbPut('areas',a); showHome();
+  }
+  async function restart(a){
+    if(!confirm('Start "'+a.name+'" again from the very beginning? Your progress will be reset.')) return;
+    a.p=0; await dbPut('areas',a); showHome();
+  }
+  async function delArea(a){
+    if(!confirm('Delete "'+a.name+'" and its progress? This cannot be undone (unless you have a backup).')) return;
+    await dbDel('areas',a.id); await dbDel('graphs',a.id); showHome();
+  }
+  function download(name,text,type){
+    const url=URL.createObjectURL(new Blob([text],{type:type||'application/json'}));
+    const a=document.createElement('a'); a.href=url; a.download=name; document.body.append(a); a.click(); a.remove();
+    setTimeout(()=>URL.revokeObjectURL(url),3000);
+  }
+  async function exportAll(){
+    const areas=await dbAll('areas'), graphs=await dbAll('graphs');
+    if(!areas.length){toast('Nothing to back up yet.');return;}
+    download('street-walker-backup-'+new Date().toISOString().slice(0,10)+'.json',JSON.stringify({sw:1,areas:areas,graphs:graphs}));
+    toast('Backup downloaded.');
+  }
+  async function importAll(file){
+    if(!file) return;
+    try{
+      const j=JSON.parse(await file.text());
+      if(!j.sw||!j.areas||!j.graphs) throw new Error('That is not a Street Walker backup.');
+      if(!confirm('Restore '+j.areas.length+' area(s)? Areas with the same ID on this device will be replaced by the backup copy.')) return;
+      for(const a of j.areas) await dbPut('areas',a);
+      for(const g of j.graphs) await dbPut('graphs',g);
+      toast('Restored '+j.areas.length+' area(s).'); showHome();
+    }catch(e){toast('Restore failed: '+e.message,6000);}
+  }
+
+  // ---------- NEW AREA (draw, plan, save)
+  const cv=$('lasso'), ctx=cv.getContext('2d');
+  let pts=[], drawing=false, armed=false;
+  function arm(on){
+    armed=on; cv.style.display=on?'block':'none';
+    const b=$('drawBtn');
+    if(on){ cv.width=$('map').clientWidth; cv.height=$('map').clientHeight; ctx.clearRect(0,0,cv.width,cv.height); if(b)b.textContent='Drag a loop on the map...'; }
+    else if(b) b.textContent=draft&&draft.poly?'Redraw area':'Draw area';
+  }
+  document.addEventListener('keydown',e=>{if(e.key==='Escape'&&armed){arm(false);drawing=false;}});
+  cv.addEventListener('pointerdown',e=>{drawing=true;pts=[];cv.setPointerCapture(e.pointerId);ctx.clearRect(0,0,cv.width,cv.height);addPt(e);});
+  cv.addEventListener('pointermove',e=>{if(drawing){addPt(e);redrawLasso();}});
+  cv.addEventListener('pointerup',()=>{if(drawing){drawing=false;finishLasso();}});
+  cv.addEventListener('pointercancel',()=>{drawing=false;});
+  function addPt(e){const r=cv.getBoundingClientRect(); pts.push([e.clientX-r.left,e.clientY-r.top]);}
+  function redrawLasso(){
+    ctx.clearRect(0,0,cv.width,cv.height); ctx.beginPath();
+    pts.forEach((p,i)=>i?ctx.lineTo(p[0],p[1]):ctx.moveTo(p[0],p[1]));
+    ctx.strokeStyle='#1f6feb'; ctx.lineWidth=4; ctx.stroke();
+  }
+  function finishLasso(){
+    arm(false);
+    if(pts.length<8){nstat('That loop was too small. Try again.',true);return;}
+    const ll=pts.map(p=>{const q=map.containerPointToLatLng(L.point(p[0],p[1]));return [q.lat,q.lng];});
+    setDraftArea(ENGINE.simplifyPoly(ll,90),ll[0]);
+  }
+  let nameInput=null;
+  function nstat(t,err){const s=$('nstatus'); if(s){s.textContent=t; s.className='status'+(err?' err':'');}}
+  function setDraftArea(poly,start){
+    draft={poly:poly,start:start,pk:null};
+    ml.clearLayers();
+    L.polygon(poly,{color:'#1f6feb',weight:2,fillOpacity:.06,interactive:false}).addTo(ml);
+    placeStart(start);
+    const a=ENGINE.areaKm2(poly);
+    $('areaInfo').textContent='Area: '+a.toFixed(2)+' km2'+(a>8?'. Large: the map server may time out. Consider two smaller loops.':'.');
+    $('planBtn').disabled=false; $('drawBtn').textContent='Redraw area';
+    $('saveBox').style.display='none';
+    nstat('Area set. Name it, then press Plan route.');
+  }
+  let startMarker=null;
+  function placeStart(ll){
+    draft.start=ll;
+    if(startMarker) ml.removeLayer(startMarker);
+    startMarker=L.marker(ll,{draggable:true,icon:L.divIcon({className:'',html:'<div class="startpin"></div>',iconSize:[18,18],iconAnchor:[9,9]})}).addTo(ml);
+    startMarker.on('dragend',()=>{const p=startMarker.getLatLng(); draft.start=[p.lat,p.lng]; nstat('Start moved. Press Plan route again.'); $('saveBox').style.display='none';});
+  }
+  async function searchPlace(){
+    const q=$('q').value.trim(); if(!q) return;
+    try{
+      const r=await fetch('https://nominatim.openstreetmap.org/search?format=json&limit=1&q='+encodeURIComponent(q));
+      const j=await r.json();
+      if(!j.length){nstat('Place not found.',true);return;}
+      map.setView([+j[0].lat,+j[0].lon],16);
+    }catch(e){nstat('Search failed: '+e.message,true);}
+  }
+  async function showNew(){
+    leaveWalk(); view='new'; ml.clearLayers(); draft=null; startMarker=null; map.off('click',onTap);
+    try{ await drawSavedOutlines(); }catch(e){}
+    const nm=h('input',{type:'text',id:'aname',placeholder:'Name, e.g. Monday'});
+    const chips=h('div',{class:'chips'},DAYS.slice(0,5).map(d=>h('button',{onclick:()=>{nm.value=d;}},d.slice(0,3))));
+    setPanel(
+      h('div',{class:'row'},h('button',{class:'fixed',onclick:showHome},'< Back'),h('h1',{style:'margin:0'},'New area')),
+      h('h2',null,'1. Name'),nm,chips,
+      h('h2',null,'2. Find the place'),
+      h('div',{class:'row'},h('input',{type:'text',id:'q',placeholder:'Town or postcode',onkeydown:e=>{if(e.key==='Enter')searchPlace();}}),h('button',{class:'fixed',onclick:searchPlace},'Go')),
+      h('h2',null,'3. Circle the area'),
+      h('div',{class:'row'},h('button',{class:'primary',id:'drawBtn',onclick:()=>arm(!armed)},'Draw area')),
+      h('div',{class:'small',id:'areaInfo'},'Press Draw area, then drag one loop around the streets (finger or mouse). Let go to close it. Grey outlines are your other saved areas.'),
+      h('h2',null,'4. Street types'),
+      h('label',{class:'chk'},h('input',{type:'checkbox',id:'tResi',checked:true}),' Residential and side streets'),
+      h('label',{class:'chk'},h('input',{type:'checkbox',id:'tMain',checked:true}),' Main roads (primary, secondary, tertiary)'),
+      h('label',{class:'chk'},h('input',{type:'checkbox',id:'tServ'}),' Service roads (yards, estates)'),
+      h('label',{class:'chk'},h('input',{type:'checkbox',id:'tFoot'}),' Footpaths and alleys'),
+      h('div',{class:'small',style:'margin-top:6px'},'Start point: drag the green pin after drawing, or '),
+      h('div',{class:'row',style:'margin-top:4px'},h('button',{onclick:startAtMe},'Start at my location')),
+      h('h2',null,'5. Plan'),
+      h('button',{class:'primary',id:'planBtn',style:'width:100%',disabled:true,onclick:planRoute},'Plan route'),
+      h('div',{class:'status',id:'nstatus'},'Waiting for an area.'),
+      h('div',{id:'saveBox',style:'display:none'},h('h2',null,'Result'),h('div',{id:'stats'}),h('button',{class:'primary',style:'width:100%;margin-top:8px',onclick:saveArea},'Save this area')));
+  }
+  function startAtMe(){
+    if(!draft){nstat('Draw the area first.',true);return;}
+    if(!navigator.geolocation){nstat('Location is not available here.',true);return;}
+    navigator.geolocation.getCurrentPosition(p=>{placeStart([p.coords.latitude,p.coords.longitude]); nstat('Start set to your location. Press Plan route.'); $('saveBox').style.display='none';},
+      e=>nstat('Could not get location: '+e.message+'. Drag the green pin instead.',true));
+  }
+  const ENDPOINTS=['https://overpass-api.de/api/interpreter','https://overpass.kumi.systems/api/interpreter','https://maps.mail.ru/osm/tools/overpass/api/interpreter'];
+  async function fetchOverpass(query){
+    let lastErr=null;
+    for(const url of ENDPOINTS){
+      try{
+        const ctl=new AbortController(); const t=setTimeout(()=>ctl.abort(),200000);
+        const r=await fetch(url,{method:'POST',body:'data='+encodeURIComponent(query),headers:{'Content-Type':'application/x-www-form-urlencoded'},signal:ctl.signal});
+        clearTimeout(t);
+        if(!r.ok) throw new Error('HTTP '+r.status);
+        const j=await r.json();
+        if(j.remark && /error|timed out|out of memory/i.test(j.remark) && !(j.elements&&j.elements.length)) throw new Error(j.remark);
+        return j;
+      }catch(e){lastErr=e; nstat('Map server busy ('+e.message+'). Trying another...');}
+    }
+    throw new Error('All map servers failed: '+(lastErr&&lastErr.message));
+  }
+  const tick=()=>new Promise(r=>setTimeout(r,25));
+  async function planRoute(){
+    if(!draft||!draft.poly) return;
+    $('planBtn').disabled=true; $('saveBox').style.display='none'; draft.pk=null;
+    try{
+      const opts={resi:$('tResi').checked,main:$('tMain').checked,serv:$('tServ').checked,foot:$('tFoot').checked};
+      nstat('Fetching streets from OpenStreetMap...');
+      const osm=await fetchOverpass(ENGINE.buildQuery(draft.poly,opts));
+      nstat('Building street network ('+osm.elements.length+' roads)...'); await tick();
+      const G=ENGINE.buildGraph(osm,draft.poly);
+      const names=new Set(G.edges.filter(e=>e.req).map(e=>e.name));
+      if(!names.size) throw new Error('No streets found inside the circled area. Try another area or street types.');
+      const streetM=G.edges.reduce((s,e)=>s+(e.req?e.len:0),0);
+      nstat('Linking separate pieces and solving the route...'); await tick();
+      const info=ENGINE.connect(G);
+      const R=ENGINE.planRoute(G,draft.start[0],draft.start[1]);
+      if(!R.ok) throw new Error('Route check failed: used '+R.arcs.length+' of '+R.nArc+' street passes. Please report this area.');
+      draft.pk=ENGINE.pack(G,R); draft.opts=opts; draft.streetM=streetM; draft.nStreets=names.size;
+      draft.totalM=draft.pk.arcs.reduce((s,a)=>s+draft.pk.edges[a>>1][2],0);
+      const segs=draft.pk.edges.map(e=>[[draft.pk.lat[e[0]],draft.pk.lon[e[0]]],[draft.pk.lat[e[1]],draft.pk.lon[e[1]]]]);
+      if(draft.grey) ml.removeLayer(draft.grey);
+      draft.grey=L.polyline(segs,{color:'#1f6feb',weight:2.5,opacity:.8,interactive:false}).addTo(ml);
+      const st=$('stats'); st.replaceChildren();
+      const rows=[['Streets (by name)',String(draft.nStreets)],['Street length (one pass)',fmtKm(streetM)],['Route length (both directions)',fmtKm(draft.totalM)]];
+      if(info.connectorM>0) rows.push(['Extra to link separate pieces',fmtKm(info.connectorM*2)+' (both ways)']);
+      if(info.gaps>0) rows.push(['Straight jumps (no mapped path)',String(info.gaps)]);
+      rows.forEach(r=>st.append(h('div',{class:'stat'},h('span',null,r[0]),h('b',null,r[1]))));
+      $('saveBox').style.display='block';
+      nstat('Done. Route verified: every street pass used exactly once. Save it to keep it.');
+    }catch(e){nstat(e.message,true);}
+    $('planBtn').disabled=false;
+  }
+  async function saveArea(){
+    const name=($('aname').value||'').trim();
+    if(!name){nstat('Give the area a name first (for example Monday).',true);return;}
+    if(!draft||!draft.pk) return;
+    try{
+      const id='a'+Date.now().toString(36)+Math.random().toString(36).slice(2,6);
+      const meta={id:id,name:name,created:new Date().toISOString(),lastWalked:null,poly:draft.poly,opts:draft.opts,start:draft.start,
+        totalM:draft.totalM,streetM:draft.streetM,nStreets:draft.nStreets,N:draft.pk.arcs.length,p:0};
+      await dbPut('graphs',Object.assign({id:id},draft.pk));
+      await dbPut('areas',meta);
+      try{ if(navigator.storage&&navigator.storage.persist) navigator.storage.persist(); }catch(e){}
+      toast('Saved "'+name+'".');
+      showHome();
+    }catch(e){nstat('Could not save: '+e.message,true);}
+  }
+
+  // ---------- WALK (resume, GPS, pause)
+  let wake=null, watchId=null, saveT=null;
+  async function openWalk(id){
+    try{
+      const meta=await dbGet('areas',id), g=await dbGet('graphs',id);
+      if(!meta||!g) throw new Error('Saved route not found.');
+      leaveWalk(); view='walk'; ml.clearLayers(); faint.clearLayers();
+      const M=ENGINE.unpack(g);
+      W={meta:meta,M:M,p:Math.min(meta.p||0,M.N),hist:[],auto:true,startP:Math.min(meta.p||0,M.N),gps:null,gpsDot:null,gpsAcc:null};
+      W.done=L.polyline([],{color:'#9ca3af',weight:3,opacity:.85,interactive:false}).addTo(ml);
+      W.rest=L.polyline([],{color:'#1f6feb',weight:3,opacity:.45,interactive:false}).addTo(ml);
+      W.ahead=L.polyline([],{color:'#e6194b',weight:6,opacity:.9,interactive:false}).addTo(ml);
+      W.pin=L.marker([0,0],{interactive:false,icon:L.divIcon({className:'',html:'<div class="startpin"></div>',iconSize:[18,18],iconAnchor:[9,9]})}).addTo(ml);
+      map.on('click',onTap);
+      buildWalkPanel();
+      refresh(true);
+      const ll=nodeLL(W.p<M.N?M.from[W.p]:M.to[M.N-1]);
+      map.setView(ll,17);
+      startGps(); requestWake();
+      toast('Tap the map any time to say where you are.',4500);
+    }catch(e){toast(e.message,6000);}
+  }
+  const nodeLL=v=>[W.M.lat[v],W.M.lon[v]];
+  function leaveWalk(){
+    if(!W) return;
+    flushSave();
+    if(watchId!=null){navigator.geolocation.clearWatch(watchId);watchId=null;}
+    if(wake){try{wake.release();}catch(e){} wake=null;}
+    W=null; map.off('click',onTap);
+  }
+  async function requestWake(){
+    try{ if(navigator.wakeLock && view==='walk') wake=await navigator.wakeLock.request('screen'); }catch(e){}
+  }
+  document.addEventListener('visibilitychange',()=>{
+    if(document.visibilityState==='hidden') flushSave();
+    else if(view==='walk' && W) requestWake();
+  });
+  window.addEventListener('pagehide',flushSave);
+
+  function buildWalkPanel(){
+    setPanel(
+      h('div',{class:'row'},h('button',{class:'fixed',onclick:showHome},'Pause and exit'),h('b',{style:'text-align:right'},W.meta.name)),
+      h('div',{class:'cur',id:'wCur'}),
+      h('div',{id:'wLeft',class:'small'}),
+      h('div',{id:'wNext',class:'small',style:'margin-top:4px'}),
+      h('div',{class:'bar',style:'margin-top:10px'},h('i',{id:'wBar',style:'width:0'})),
+      h('div',{id:'wProg',class:'small'}),
+      h('div',{class:'row big',style:'margin-top:10px'},
+        h('button',{onclick:()=>stepJump(-1)},'< Prev street'),
+        h('button',{class:'primary',onclick:()=>stepJump(1)},'Next street >')),
+      h('div',{class:'row'},
+        h('button',{id:'wUndo',onclick:undo},'Undo'),
+        h('button',{id:'wAuto',onclick:()=>{W.auto=!W.auto;refresh();}}, ''),
+        h('button',{onclick:centre},'Centre')),
+      h('div',{class:'small',id:'wGps',style:'margin-top:6px'}),
+      h('div',{class:'small'},'Your place is saved automatically. Close the tab whenever you like and press Resume next time.'));
+  }
+  function refresh(rebuild){
+    const M=W.M, p=W.p;
+    const path=[]; const n=M.N;
+    if(rebuild!==false){
+      const d=[], r=[], a=[];
+      const ahEnd=(()=>{let k=p; const lim=M.cum[Math.min(p,n)]+450; while(k<n&&M.cum[k]<lim)k++; return k;})();
+      for(let i=0;i<=p&&i<n;i++) d.push(nodeLL(M.from[i]));
+      if(p>=n&&n>0) d.push(nodeLL(M.to[n-1]));
+      for(let i=p;i<n;i++) r.push(nodeLL(M.from[i]));
+      if(n>0&&p<n) r.push(nodeLL(M.to[n-1]));
+      for(let i=p;i<ahEnd&&i<n;i++) a.push(nodeLL(M.from[i]));
+      if(ahEnd>p&&ahEnd<=n) a.push(nodeLL(M.to[ahEnd-1]));
+      W.done.setLatLngs(d); W.rest.setLatLngs(r); W.ahead.setLatLngs(a);
+      W.pin.setLatLng(p<n?nodeLL(M.from[p]):nodeLL(M.to[n-1]));
+    }
+    const fin=p>=n;
+    const si=ENGINE.stepIdx(M,p), se=ENGINE.stepEnd(M,si);
+    if(fin){ $('wCur').textContent='Area finished!'; $('wLeft').textContent='Every street has been walked both ways. Use Start over on the home screen to repeat it.'; $('wNext').textContent=''; }
+    else{
+      $('wCur').textContent=M.names[M.nm[p]];
+      $('wLeft').textContent=Math.round(M.cum[se]-M.cum[p])+' m left on this street';
+      const nx=[]; let k=se; for(let c=0;c<3&&k<n;c++){const s2=ENGINE.stepIdx(M,k), e2=ENGINE.stepEnd(M,s2); nx.push(M.names[M.nm[k]]+' ('+Math.round(M.cum[e2]-M.cum[k])+' m)'); k=e2;}
+      $('wNext').textContent=nx.length?'Next: '+nx.join(', then '):'Last street.';
+    }
+    const done=M.cum[Math.min(p,n)], tot=M.cum[n];
+    $('wBar').style.width=(tot?100*done/tot:0)+'%';
+    const sess=done-M.cum[Math.min(W.startP,n)];
+    $('wProg').textContent=Math.round(100*done/Math.max(1,tot))+'% done. '+fmtKm(tot-done)+' to go. This session: '+fmtKm(Math.max(0,sess))+'.';
+    $('wUndo').disabled=!W.hist.length;
+    $('wAuto').textContent='Auto-track: '+(W.auto?'ON':'OFF');
+    gpsInfo();
+  }
+  function setP(np,manual){
+    np=Math.max(0,Math.min(W.M.N,np)); if(np===W.p) return;
+    if(manual){W.hist.push(W.p); if(W.hist.length>60)W.hist.shift();}
+    W.p=np; refresh(); scheduleSave();
+  }
+  function stepJump(dir){
+    const M=W.M, si=ENGINE.stepIdx(M,W.p);
+    if(dir>0) setP(ENGINE.stepEnd(M,si),true);
+    else setP(W.p>M.stepStart[si]?M.stepStart[si]:M.stepStart[Math.max(0,si-1)],true);
+  }
+  function undo(){ if(W.hist.length){W.p=W.hist.pop(); refresh(); scheduleSave();} }
+  function centre(){
+    if(W.gps) map.setView([W.gps.lat,W.gps.lon],Math.max(map.getZoom(),17)); else map.setView(W.pin.getLatLng(),Math.max(map.getZoom(),17));
+  }
+  function onTap(e){
+    if(!W||armed) return;
+    const j=ENGINE.nearestArc(W.M,W.p,e.latlng.lat,e.latlng.lng,80);
+    if(j<0){toast('No route near there. Tap closer to a street on the route.');return;}
+    setP(j,true); toast('Position set: '+W.M.names[W.M.nm[j]]);
+  }
+  function startGps(){
+    if(!navigator.geolocation){$('wGps').textContent='GPS not available here. Use tap-to-set and the street buttons.';return;}
+    watchId=navigator.geolocation.watchPosition(pos=>{
+      if(!W) return;
+      const c=pos.coords; W.gps={lat:c.latitude,lon:c.longitude,acc:c.accuracy};
+      if(!W.gpsDot){
+        W.gpsDot=L.marker([c.latitude,c.longitude],{interactive:false,icon:L.divIcon({className:'',html:'<div class="gpsdot"></div>',iconSize:[16,16],iconAnchor:[8,8]})}).addTo(ml);
+        W.gpsAcc=L.circle([c.latitude,c.longitude],{radius:c.accuracy,color:'#1f6feb',weight:1,fillOpacity:.08,interactive:false}).addTo(ml);
+      } else {W.gpsDot.setLatLng([c.latitude,c.longitude]); W.gpsAcc.setLatLng([c.latitude,c.longitude]); W.gpsAcc.setRadius(c.accuracy);}
+      if(W.auto && c.accuracy<=50){
+        let np=ENGINE.advance(W.M,W.p,c.latitude,c.longitude,c.accuracy);
+        if(np===W.p){
+          const cand=ENGINE.skipCandidate(W.M,W.p,c.latitude,c.longitude,c.accuracy);
+          if(cand>=0){ if(W.cand!=null&&Math.abs(W.cand-cand)<=2){np=cand;W.cand=null;} else W.cand=cand; } else W.cand=null;
+        } else W.cand=null;
+        if(np!==W.p){W.p=np; refresh(); scheduleSave(); return;}
+      }
+      gpsInfo();
+    },err=>{ const e=$('wGps'); if(e) e.textContent='GPS: '+err.message+'. You can still tap the map or use the street buttons.'; },
+    {enableHighAccuracy:true,maximumAge:2000,timeout:20000});
+  }
+  function gpsInfo(){
+    const e=$('wGps'); if(!e||!W) return;
+    if(!W.gps){e.textContent='Waiting for GPS...'; return;}
+    const M=W.M, p=Math.min(W.p,M.N-1), v=W.p<M.N?M.from[p]:M.to[M.N-1];
+    const d=ENGINE.mdist(W.gps.lat,W.gps.lon,M.lat[v],M.lon[v]);
+    e.textContent='GPS accuracy '+Math.round(W.gps.acc)+' m. You are '+(d>=1000?(d/1000).toFixed(1)+' km':Math.round(d)+' m')+' from the resume point (green pin).';
+  }
+  function scheduleSave(){ clearTimeout(saveT); saveT=setTimeout(flushSave,600); W&&(W._dirty=true); }
+  let lastMeta=null;
+  function flushSave(){
+    clearTimeout(saveT); saveT=null;
+    if(!W||!W._dirty) return;
+    W._dirty=false;
+    W.meta.p=W.p; W.meta.lastWalked=new Date().toISOString();
+    dbPut('areas',W.meta).catch(e=>toast('Could not save progress: '+e.message,6000));
+  }
+
+  showHome();
+})();
+</script>
+</body>
+</html>
