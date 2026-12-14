@@ -14,8 +14,8 @@
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
 <style>
 *{box-sizing:border-box}
-html,body{margin:0;height:100%;font:15px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#1d2330;-webkit-text-size-adjust:100%}
-#app{display:flex;height:100%}
+html,body{margin:0;height:100%;overscroll-behavior:none;font:15px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#1d2330;-webkit-text-size-adjust:100%}
+#app{display:flex;height:100%;position:fixed;inset:0;overflow:hidden}
 #panel{width:350px;max-width:100%;overflow-y:auto;padding:12px 14px;background:#f6f7f9;border-right:1px solid #d5d9e0;z-index:2}
 #map{flex:1;position:relative;min-width:0;min-height:0}
 h1{font-size:18px;margin:0 0 6px}
@@ -473,6 +473,7 @@ const ENGINE = (function(){
       h('div',{class:'row',style:'margin-top:6px'},
         h('button',{onclick:exportAll},'Download backup'),
         h('button',{onclick:()=>$('imp').click()},'Restore backup')),
+      h('div',{class:'small',style:'margin-top:14px'},'Version 4, 14 Dec 2026'),
       h('input',{type:'file',id:'imp',accept:'.json,application/json',style:'display:none',onchange:e=>importAll(e.target.files[0])}));
     if(list.length){ const b=L.latLngBounds([]); list.forEach(a=>a.poly.forEach(p=>b.extend(p))); map.fitBounds(b,pad()); }
   }
@@ -515,24 +516,35 @@ const ENGINE = (function(){
   const cv=$('lasso'), ctx=cv.getContext('2d');
   let pts=[], lls=[], drawing=false, armed=false;
   // while drawing, the map is frozen and none of the touches reach it
-  ['touchstart','touchmove','touchend','mousedown','mousemove','mouseup','dblclick','wheel','click'].forEach(ev=>cv.addEventListener(ev,e=>e.stopPropagation()));
+  ['mousedown','mousemove','mouseup','dblclick','wheel','click','contextmenu'].forEach(ev=>cv.addEventListener(ev,e=>e.stopPropagation()));
   function freezeMap(on){
     ['dragging','touchZoom','doubleClickZoom','scrollWheelZoom','boxZoom','keyboard'].forEach(k=>{ if(map[k]) on?map[k].disable():map[k].enable(); });
   }
   function arm(on){
     if(on&&tapMode) endTap();
-    armed=on; cv.style.display=on?'block':'none'; freezeMap(on);
+    armed=on; cv.style.display=on?'block':'none'; freezeMap(on); drawing=false;
     const b=$('drawBtn');
-    if(on){ cv.width=$('map').clientWidth; cv.height=$('map').clientHeight; ctx.clearRect(0,0,cv.width,cv.height); if(b)b.textContent='Drag a loop on the map...'; }
-    else if(b) b.textContent='Draw with finger';
+    if(on){
+      cv.width=$('map').clientWidth; cv.height=$('map').clientHeight; ctx.clearRect(0,0,cv.width,cv.height);
+      ctx.font='bold 16px system-ui,sans-serif'; ctx.textAlign='center'; ctx.fillStyle='rgba(31,111,235,.9)';
+      ctx.fillRect(cv.width/2-150,cv.height-60,300,34); ctx.fillStyle='#fff'; ctx.fillText('Map is locked. Draw a loop now.',cv.width/2,cv.height-37);
+      if(b)b.textContent='Drag a loop on the map...';
+    } else if(b) b.textContent='Draw with finger';
   }
-  document.addEventListener('keydown',e=>{if(e.key==='Escape'&&armed){arm(false);drawing=false;}});
-  cv.addEventListener('pointerdown',e=>{drawing=true;pts=[];lls=[];try{cv.setPointerCapture(e.pointerId);}catch(x){} ctx.clearRect(0,0,cv.width,cv.height);addPt(e);e.preventDefault();});
-  cv.addEventListener('pointermove',e=>{if(drawing){addPt(e);redrawLasso();e.preventDefault();}});
-  cv.addEventListener('pointerup',()=>{if(drawing){drawing=false;finishLasso();}});
-  cv.addEventListener('pointercancel',()=>{if(drawing){drawing=false;finishLasso();}});
-  function addPt(e){
-    const r=cv.getBoundingClientRect(), x=e.clientX-r.left, y=e.clientY-r.top;
+  document.addEventListener('keydown',e=>{if(e.key==='Escape'&&armed){arm(false);}});
+  function down(x,y){drawing=true;pts=[];lls=[];ctx.clearRect(0,0,cv.width,cv.height);addXY(x,y);}
+  function end(){if(drawing){drawing=false;finishLasso();}}
+  // touch (phone): handled directly so the page and the map can never take the gesture
+  cv.addEventListener('touchstart',e=>{e.preventDefault();e.stopPropagation();const t=e.touches[0];if(t)down(t.clientX,t.clientY);},{passive:false});
+  cv.addEventListener('touchmove',e=>{e.preventDefault();e.stopPropagation();const t=e.touches[0];if(drawing&&t){addXY(t.clientX,t.clientY);redrawLasso();}},{passive:false});
+  cv.addEventListener('touchend',e=>{e.preventDefault();e.stopPropagation();end();},{passive:false});
+  cv.addEventListener('touchcancel',e=>{e.preventDefault();e.stopPropagation();end();},{passive:false});
+  // mouse (computer)
+  cv.addEventListener('pointerdown',e=>{if(e.pointerType!=='mouse')return;try{cv.setPointerCapture(e.pointerId);}catch(x){} down(e.clientX,e.clientY);});
+  cv.addEventListener('pointermove',e=>{if(e.pointerType==='mouse'&&drawing){addXY(e.clientX,e.clientY);redrawLasso();}});
+  cv.addEventListener('pointerup',e=>{if(e.pointerType==='mouse')end();});
+  function addXY(cx,cy){
+    const r=cv.getBoundingClientRect(), x=cx-r.left, y=cy-r.top;
     pts.push([x,y]);
     const q=map.containerPointToLatLng(L.point(x,y)); lls.push([q.lat,q.lng]);  // converted at once, map cannot move
   }
