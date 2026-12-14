@@ -444,7 +444,7 @@ const ENGINE = (function(){
 
   // ---------- HOME
   async function showHome(){
-    leaveWalk(); view='home'; ml.clearLayers(); draft=null; map.off('click',onTap);
+    if(tapMode) endTap(); arm(false); leaveWalk(); view='home'; ml.clearLayers(); draft=null; map.off('click',onTap);
     let list=[];
     try{ list=await drawSavedOutlines(); }catch(e){ setPanel(h('h1',null,'Street Walker'),h('div',{class:'status err'},e.message)); return; }
     const td=todayName().slice(0,3).toLowerCase();
@@ -513,19 +513,29 @@ const ENGINE = (function(){
 
   // ---------- NEW AREA (draw, plan, save)
   const cv=$('lasso'), ctx=cv.getContext('2d');
-  let pts=[], drawing=false, armed=false;
+  let pts=[], lls=[], drawing=false, armed=false;
+  // while drawing, the map is frozen and none of the touches reach it
+  ['touchstart','touchmove','touchend','mousedown','mousemove','mouseup','dblclick','wheel','click'].forEach(ev=>cv.addEventListener(ev,e=>e.stopPropagation()));
+  function freezeMap(on){
+    ['dragging','touchZoom','doubleClickZoom','scrollWheelZoom','boxZoom','keyboard'].forEach(k=>{ if(map[k]) on?map[k].disable():map[k].enable(); });
+  }
   function arm(on){
-    armed=on; cv.style.display=on?'block':'none';
+    if(on&&tapMode) endTap();
+    armed=on; cv.style.display=on?'block':'none'; freezeMap(on);
     const b=$('drawBtn');
     if(on){ cv.width=$('map').clientWidth; cv.height=$('map').clientHeight; ctx.clearRect(0,0,cv.width,cv.height); if(b)b.textContent='Drag a loop on the map...'; }
-    else if(b) b.textContent=draft&&draft.poly?'Redraw area':'Draw area';
+    else if(b) b.textContent='Draw with finger';
   }
   document.addEventListener('keydown',e=>{if(e.key==='Escape'&&armed){arm(false);drawing=false;}});
-  cv.addEventListener('pointerdown',e=>{drawing=true;pts=[];cv.setPointerCapture(e.pointerId);ctx.clearRect(0,0,cv.width,cv.height);addPt(e);});
-  cv.addEventListener('pointermove',e=>{if(drawing){addPt(e);redrawLasso();}});
+  cv.addEventListener('pointerdown',e=>{drawing=true;pts=[];lls=[];try{cv.setPointerCapture(e.pointerId);}catch(x){} ctx.clearRect(0,0,cv.width,cv.height);addPt(e);e.preventDefault();});
+  cv.addEventListener('pointermove',e=>{if(drawing){addPt(e);redrawLasso();e.preventDefault();}});
   cv.addEventListener('pointerup',()=>{if(drawing){drawing=false;finishLasso();}});
-  cv.addEventListener('pointercancel',()=>{drawing=false;});
-  function addPt(e){const r=cv.getBoundingClientRect(); pts.push([e.clientX-r.left,e.clientY-r.top]);}
+  cv.addEventListener('pointercancel',()=>{if(drawing){drawing=false;finishLasso();}});
+  function addPt(e){
+    const r=cv.getBoundingClientRect(), x=e.clientX-r.left, y=e.clientY-r.top;
+    pts.push([x,y]);
+    const q=map.containerPointToLatLng(L.point(x,y)); lls.push([q.lat,q.lng]);  // converted at once, map cannot move
+  }
   function redrawLasso(){
     ctx.clearRect(0,0,cv.width,cv.height); ctx.beginPath();
     pts.forEach((p,i)=>i?ctx.lineTo(p[0],p[1]):ctx.moveTo(p[0],p[1]));
@@ -533,9 +543,34 @@ const ENGINE = (function(){
   }
   function finishLasso(){
     arm(false);
-    if(pts.length<8){nstat('That loop was too small. Try again.',true);return;}
-    const ll=pts.map(p=>{const q=map.containerPointToLatLng(L.point(p[0],p[1]));return [q.lat,q.lng];});
-    setDraftArea(ENGINE.simplifyPoly(ll,90),ll[0]);
+    if(lls.length<8){nstat('That loop was too small. Try again, or use Tap corners.',true);return;}
+    setDraftArea(ENGINE.simplifyPoly(lls,90),lls[0]);
+  }
+  // tap-the-corners mode: the map stays free to pan and zoom between taps
+  let corners=[], tapMode=false, tapLayer=null;
+  function startTap(){
+    arm(false); tapMode=true; corners=[];
+    if(tapLayer) ml.removeLayer(tapLayer);
+    tapLayer=L.layerGroup().addTo(ml);
+    $('tapCtl').style.display='block'; map.on('click',onCorner); drawCorners();
+    nstat('Tap the corners of the area one by one. Move and zoom the map whenever you need to.');
+  }
+  function onCorner(e){ if(!tapMode) return; corners.push([e.latlng.lat,e.latlng.lng]); drawCorners(); }
+  function drawCorners(){
+    if(!tapLayer) return; tapLayer.clearLayers();
+    corners.forEach(c=>L.circleMarker(c,{radius:7,color:'#fff',weight:2,fillColor:'#1f6feb',fillOpacity:1,interactive:false}).addTo(tapLayer));
+    if(corners.length>1) L.polygon(corners,{color:'#1f6feb',weight:3,fillOpacity:.08,interactive:false}).addTo(tapLayer);
+    const n=$('tapN'); if(n) n.textContent=corners.length+' corner'+(corners.length===1?'':'s');
+  }
+  function undoCorner(){ corners.pop(); drawCorners(); }
+  function endTap(){
+    tapMode=false; map.off('click',onCorner);
+    const t=$('tapCtl'); if(t) t.style.display='none';
+    if(tapLayer){ ml.removeLayer(tapLayer); tapLayer=null; }
+  }
+  function finishTap(){
+    if(corners.length<3){nstat('Tap at least 3 corners first.',true);return;}
+    const c=corners.slice(); endTap(); setDraftArea(ENGINE.simplifyPoly(c,90),c[0]);
   }
   let nameInput=null;
   function nstat(t,err){const s=$('nstatus'); if(s){s.textContent=t; s.className='status'+(err?' err':'');}}
@@ -546,7 +581,7 @@ const ENGINE = (function(){
     placeStart(start);
     const a=ENGINE.areaKm2(poly);
     $('areaInfo').textContent='Area: '+a.toFixed(2)+' km2'+(a>8?'. Large: the map server may time out. Consider two smaller loops.':'.');
-    $('planBtn').disabled=false; $('drawBtn').textContent='Redraw area';
+    $('planBtn').disabled=false;
     $('saveBox').style.display='none';
     nstat('Area set. Name it, then press Plan route.');
   }
@@ -567,7 +602,7 @@ const ENGINE = (function(){
     }catch(e){nstat('Search failed: '+e.message,true);}
   }
   async function showNew(){
-    leaveWalk(); view='new'; ml.clearLayers(); draft=null; startMarker=null; map.off('click',onTap);
+    if(tapMode) endTap(); arm(false); leaveWalk(); view='new'; ml.clearLayers(); draft=null; startMarker=null; map.off('click',onTap);
     try{ await drawSavedOutlines(); }catch(e){}
     const nm=h('input',{type:'text',id:'aname',placeholder:'Name, e.g. Monday'});
     const chips=h('div',{class:'chips'},DAYS.slice(0,5).map(d=>h('button',{onclick:()=>{nm.value=d;}},d.slice(0,3))));
@@ -576,9 +611,10 @@ const ENGINE = (function(){
       h('h2',null,'1. Name'),nm,chips,
       h('h2',null,'2. Find the place'),
       h('div',{class:'row'},h('input',{type:'text',id:'q',placeholder:'Town or postcode',onkeydown:e=>{if(e.key==='Enter')searchPlace();}}),h('button',{class:'fixed',onclick:searchPlace},'Go')),
-      h('h2',null,'3. Circle the area'),
-      h('div',{class:'row'},h('button',{class:'primary',id:'drawBtn',onclick:()=>arm(!armed)},'Draw area')),
-      h('div',{class:'small',id:'areaInfo'},'Press Draw area, then drag one loop around the streets (finger or mouse). Let go to close it. Grey outlines are your other saved areas.'),
+      h('h2',null,'3. Mark the area'),
+      h('div',{class:'row'},h('button',{class:'primary',id:'drawBtn',onclick:()=>arm(!armed)},'Draw with finger'),h('button',{id:'tapBtn',onclick:startTap},'Tap corners')),
+      h('div',{id:'tapCtl',style:'display:none'},h('div',{class:'row'},h('span',{id:'tapN',class:'fixed small'},'0 corners'),h('button',{onclick:undoCorner},'Undo point'),h('button',{class:'primary',onclick:finishTap},'Finish area'),h('button',{onclick:endTap},'Cancel'))),
+      h('div',{class:'small',id:'areaInfo'},'Draw with finger: the map freezes, drag one loop, let go. Tap corners: tap around the edge, zooming and moving the map as you like. Grey outlines are your other saved areas.'),
       h('h2',null,'4. Street types'),
       h('label',{class:'chk'},h('input',{type:'checkbox',id:'tResi',checked:true}),' Residential and side streets'),
       h('label',{class:'chk'},h('input',{type:'checkbox',id:'tMain',checked:true}),' Main roads (primary, secondary, tertiary)'),
