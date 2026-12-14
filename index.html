@@ -101,7 +101,9 @@ const ENGINE = (function(){
     }
     return inside;
   }
-  function areaKm2(poly){
+  const asRings=p=>(p.length&&typeof p[0][0]==='number')?[p]:p;
+  function areaKm2(poly){ return asRings(poly).reduce((t,r)=>t+areaRing(r),0); }
+  function areaRing(poly){
     const lat0=poly.reduce((s,p)=>s+p[0],0)/poly.length;
     const kx=111320*Math.cos(lat0*D2R), ky=110540;
     let a=0;
@@ -147,18 +149,19 @@ const ENGINE = (function(){
     if(opts.serv) t.push('service');
     if(opts.foot) t.push('pedestrian','footway','path');
     if(!t.length) throw new Error('Pick at least one street type.');
-    const p=poly.map(q=>q[0].toFixed(6)+' '+q[1].toFixed(6)).join(' ');
-    return '[out:json][timeout:180];way["highway"~"^('+t.join('|')+')$"]'
+    const body='way["highway"~"^('+t.join('|')+')$"]'
       +'["access"!~"^(private|no)$"]["foot"!~"^no$"]'
-      +'["footway"!~"^(sidewalk|crossing)$"]["service"!~"^(driveway|parking_aisle|drive-through)$"]'
-      +'(poly:"'+p+'");out geom;';
+      +'["footway"!~"^(sidewalk|crossing)$"]["service"!~"^(driveway|parking_aisle|drive-through)$"]';
+    const parts=asRings(poly).map(r=>body+'(poly:"'+r.map(q=>q[0].toFixed(6)+' '+q[1].toFixed(6)).join(' ')+'");');
+    return '[out:json][timeout:180];('+parts.join('')+');out geom;';
   }
 
   function buildGraph(osm, poly){
+    const RS=asRings(poly);
     const idx=new Map(), lat=[], lon=[], ins=[], edges=[], seen=new Set();
     const nodeOf=(id,la,lo)=>{
       let i=idx.get(id);
-      if(i===undefined){i=lat.length; idx.set(id,i); lat.push(la); lon.push(lo); ins.push(pointInPoly(la,lo,poly));}
+      if(i===undefined){i=lat.length; idx.set(id,i); lat.push(la); lon.push(lo); ins.push(RS.some(r=>pointInPoly(la,lo,r)));}
       return i;
     };
     for(const el of osm.elements){
@@ -389,7 +392,7 @@ const ENGINE = (function(){
 
 <script>
 (function(){
-  const APP_VERSION='7';
+  const APP_VERSION='8';
   // self-update: if the server has a newer copy than the one this phone cached, load it
   try{
     fetch('index.html?_='+Date.now(),{cache:'no-store'}).then(r=>r.text()).then(t=>{
@@ -470,7 +473,7 @@ const ENGINE = (function(){
     faint.clearLayers();
     return dbAll('areas').then(list=>{
       list.forEach(a=>{ if(a.id===skipId) return;
-        L.polygon(a.poly,{color:'#6b7280',weight:1.5,fillOpacity:.05,interactive:false}).bindTooltip(a.name,{permanent:true,direction:'center',className:'plabel'}).addTo(faint);
+        (a.rings||[a.poly]).forEach((r,i)=>{ const pg=L.polygon(r,{color:'#6b7280',weight:1.5,fillOpacity:.05,interactive:false}); if(i===0) pg.bindTooltip(a.name,{permanent:true,direction:'center',className:'plabel'}); pg.addTo(faint); });
       });
       return list;
     });
@@ -478,7 +481,7 @@ const ENGINE = (function(){
 
   // ---------- HOME
   async function showHome(){
-    if(tapMode) endTap(); arm(false); leaveWalk(); view='home'; ml.clearLayers(); draft=null; map.off('click',onTap);
+    session=false; strokes=[]; pieces=[]; outLayer=null; if(tapMode) endTap(); arm(false); leaveWalk(); view='home'; ml.clearLayers(); draft=null; map.off('click',onTap);
     let list=[];
     try{ list=await drawSavedOutlines(); }catch(e){ setPanel(h('h1',null,'Street Walker'),h('div',{class:'status err'},e.message)); return; }
     let allDrops=[]; try{ allDrops=await dbAll('drops'); }catch(e){}
@@ -518,7 +521,7 @@ const ENGINE = (function(){
       h('div',{class:'small',style:'margin-top:10px'},'Last backup: '+(bAt?fmtDate(bAt):'never')+'. Browser storage protection: '+(persisted===true?'on':(persisted===false?'not granted by this phone':'unknown'))+'.'),
       h('div',{class:'small',style:'margin-top:6px'},'Version '+APP_VERSION+', 14 Dec 2026'),
       h('input',{type:'file',id:'imp',accept:'.json,application/json',style:'display:none',onchange:e=>importAll(e.target.files[0])}));
-    if(list.length){ const b=L.latLngBounds([]); list.forEach(a=>a.poly.forEach(p=>b.extend(p))); map.fitBounds(b,pad()); }
+    if(list.length){ const b=L.latLngBounds([]); list.forEach(a=>(a.rings||[a.poly]).forEach(r=>r.forEach(p=>b.extend(p)))); map.fitBounds(b,pad()); }
   }
   async function renameArea(a){
     const n=prompt('New name',a.name); if(!n||!n.trim()) return;
@@ -568,7 +571,7 @@ const ENGINE = (function(){
 
   // ---------- NEW AREA (draw, plan, save)
   const cv=$('lasso'), ctx=cv.getContext('2d');
-  let pts=[], lls=[], drawing=false, armed=false;
+  let pts=[], lls=[], drawing=false, armed=false, session=false, strokes=[], pieces=[], outLayer=null;
   // while drawing, the map is frozen and none of the touches reach it
   ['mousedown','mousemove','mouseup','dblclick','wheel','click','contextmenu'].forEach(ev=>cv.addEventListener(ev,e=>e.stopPropagation()));
   function freezeMap(on){
@@ -581,9 +584,9 @@ const ENGINE = (function(){
     if(on){
       cv.width=$('map').clientWidth; cv.height=$('map').clientHeight; ctx.clearRect(0,0,cv.width,cv.height);
       ctx.font='bold 16px system-ui,sans-serif'; ctx.textAlign='center'; ctx.fillStyle='rgba(31,111,235,.9)';
-      ctx.fillRect(cv.width/2-150,cv.height-60,300,34); ctx.fillStyle='#fff'; ctx.fillText('Map is locked. Draw a loop now.',cv.width/2,cv.height-37);
-      if(b)b.textContent='Drag a loop on the map...';
-    } else if(b) b.textContent='Draw with finger';
+      ctx.fillRect(cv.width/2-150,cv.height-60,300,34); ctx.fillStyle='#fff'; ctx.fillText('Map is locked. Trace the edge, lift to pause.',cv.width/2,cv.height-37);
+      if(b)b.textContent='Drawing: lift your finger to pause';
+    } else if(b) b.textContent=session?'Draw next part':'Draw outline';
   }
   document.addEventListener('keydown',e=>{if(e.key==='Escape'&&armed){arm(false);}});
   function down(x,y){drawing=true;pts=[];lls=[];ctx.clearRect(0,0,cv.width,cv.height);addXY(x,y);}
@@ -607,15 +610,62 @@ const ENGINE = (function(){
     pts.forEach((p,i)=>i?ctx.lineTo(p[0],p[1]):ctx.moveTo(p[0],p[1]));
     ctx.strokeStyle='#1f6feb'; ctx.lineWidth=4; ctx.stroke();
   }
+  // The outline is built from as many strokes as you like. Lifting your finger only pauses:
+  // zoom and move the map, press Draw next part, and carry on. Finish area closes the shape.
   function finishLasso(){
     arm(false);
-    if(lls.length<8){nstat('That loop was too small. Try again, or use Tap corners.',true);return;}
-    setDraftArea(ENGINE.simplifyPoly(lls,90),lls[0]);
+    if(!session) return;
+    if(lls.length<3){ toast('That stroke was too short. Draw again.'); return; }
+    strokes.push(lls.slice()); redrawOut(); updOut();
   }
+  function startOutline(){
+    if(tapMode) endTap();
+    session=true; strokes=[]; pieces=[]; ml.clearLayers(); startMarker=null; draft=null;
+    outLayer=L.layerGroup().addTo(ml);
+    $('planBtn').disabled=true; $('saveBox').style.display='none'; $('outCtl').style.display='block';
+    updOut(); arm(true);
+  }
+  function redrawOut(){
+    if(!outLayer) return; if(!ml.hasLayer(outLayer)) ml.addLayer(outLayer); outLayer.clearLayers();
+    pieces.forEach(r=>L.polygon(r,{color:'#1f6feb',weight:2,fillOpacity:.1,interactive:false}).addTo(outLayer));
+    strokes.forEach(st=>L.polyline(st,{color:'#1f6feb',weight:4,interactive:false}).addTo(outLayer));
+    for(let i=1;i<strokes.length;i++) L.polyline([strokes[i-1][strokes[i-1].length-1],strokes[i][0]],{color:'#1f6feb',weight:2,dashArray:'2 6',interactive:false}).addTo(outLayer);
+    const all=[].concat.apply([],strokes);
+    if(all.length>1) L.polyline([all[all.length-1],all[0]],{color:'#1f6feb',weight:2,dashArray:'6 8',interactive:false}).addTo(outLayer);
+  }
+  function updOut(){
+    const e=$('outInfo'); if(!e) return;
+    e.textContent='Shape '+(pieces.length+1)+': '+strokes.length+' stroke'+(strokes.length===1?'':'s')+'. Zoom and move the map freely, then press Draw next part to carry on from where you stopped. Finish area joins the end back to the start (dashed line).';
+  }
+  function undoStroke(){ strokes.pop(); redrawOut(); updOut(); }
+  function closePiece(){
+    const all=[].concat.apply([],strokes);
+    if(all.length<8) return false;
+    pieces.push(ENGINE.simplifyPoly(all,90)); strokes=[]; return true;
+  }
+  function newPiece(){
+    if(!closePiece()){ toast('Draw some of the outline first.'); return; }
+    redrawOut(); updOut(); toast('Shape saved. Draw the next separate shape.'); arm(true);
+  }
+  function finishOutline(){
+    if(strokes.length && !closePiece()){ toast('That last bit is too short to make a shape. Undo it or draw more.'); return; }
+    if(!pieces.length){ toast('Draw the outline first.'); return; }
+    const rings=pieces.slice(); session=false; arm(false);
+    $('outCtl').style.display='none'; if(outLayer){ ml.removeLayer(outLayer); outLayer=null; }
+    setDraftArea(rings,rings[0][0]);
+  }
+  function cancelOutline(){
+    session=false; arm(false); strokes=[]; pieces=[];
+    if(outLayer){ ml.removeLayer(outLayer); outLayer=null; }
+    const o=$('outCtl'); if(o) o.style.display='none';
+    const i=$('areaInfo'); if(i) i.textContent=OUT_HELP;
+    nstat('Waiting for an area.');
+  }
+  const OUT_HELP='Draw outline: trace the edge with your finger. Lift to pause, zoom and move the map, then press Draw next part and carry on. Finish area closes the shape. Or use Tap corners. Grey outlines are your other saved areas.';
   // tap-the-corners mode: the map stays free to pan and zoom between taps
   let corners=[], tapMode=false, tapLayer=null;
   function startTap(){
-    arm(false); tapMode=true; corners=[];
+    if(session) cancelOutline(); arm(false); tapMode=true; corners=[];
     if(tapLayer) ml.removeLayer(tapLayer);
     tapLayer=L.layerGroup().addTo(ml);
     $('tapCtl').style.display='block'; map.on('click',onCorner); drawCorners();
@@ -636,17 +686,17 @@ const ENGINE = (function(){
   }
   function finishTap(){
     if(corners.length<3){nstat('Tap at least 3 corners first.',true);return;}
-    const c=corners.slice(); endTap(); setDraftArea(ENGINE.simplifyPoly(c,90),c[0]);
+    const c=corners.slice(); endTap(); setDraftArea([ENGINE.simplifyPoly(c,90)],c[0]);
   }
   let nameInput=null;
   function nstat(t,err){const s=$('nstatus'); if(s){s.textContent=t; s.className='status'+(err?' err':'');}}
-  function setDraftArea(poly,start){
-    draft={poly:poly,start:start,pk:null};
+  function setDraftArea(rings,start){
+    draft={rings:rings,poly:rings[0],start:start,pk:null};
     ml.clearLayers();
-    L.polygon(poly,{color:'#1f6feb',weight:2,fillOpacity:.06,interactive:false}).addTo(ml);
+    rings.forEach(r=>L.polygon(r,{color:'#1f6feb',weight:2,fillOpacity:.06,interactive:false}).addTo(ml));
     placeStart(start);
-    const a=ENGINE.areaKm2(poly);
-    $('areaInfo').textContent='Area: '+a.toFixed(2)+' km2'+(a>8?'. Large: the map server may time out. Consider two smaller loops.':'.');
+    const a=ENGINE.areaKm2(rings);
+    $('areaInfo').textContent='Area: '+a.toFixed(2)+' km2'+(rings.length>1?' in '+rings.length+' shapes':'')+(a>8?'. Large: the map server may time out. Consider two smaller areas.':'.');
     $('planBtn').disabled=false;
     $('saveBox').style.display='none';
     nstat('Area set. Name it, then press Plan route.');
@@ -668,7 +718,7 @@ const ENGINE = (function(){
     }catch(e){nstat('Search failed: '+e.message,true);}
   }
   async function showNew(){
-    if(tapMode) endTap(); arm(false); leaveWalk(); view='new'; ml.clearLayers(); draft=null; startMarker=null; map.off('click',onTap);
+    session=false; strokes=[]; pieces=[]; outLayer=null; if(tapMode) endTap(); arm(false); leaveWalk(); view='new'; ml.clearLayers(); draft=null; startMarker=null; map.off('click',onTap);
     try{ await drawSavedOutlines(); }catch(e){}
     const nm=h('input',{type:'text',id:'aname',placeholder:'Name, e.g. Monday'});
     const chips=h('div',{class:'chips'},DAYS.slice(0,5).map(d=>h('button',{onclick:()=>{nm.value=d;}},d.slice(0,3))));
@@ -678,9 +728,10 @@ const ENGINE = (function(){
       h('h2',null,'2. Find the place'),
       h('div',{class:'row'},h('input',{type:'text',id:'q',placeholder:'Town or postcode',onkeydown:e=>{if(e.key==='Enter')searchPlace();}}),h('button',{class:'fixed',onclick:searchPlace},'Go')),
       h('h2',null,'3. Mark the area'),
-      h('div',{class:'row'},h('button',{class:'primary',id:'drawBtn',onclick:()=>arm(!armed)},'Draw with finger'),h('button',{id:'tapBtn',onclick:startTap},'Tap corners')),
+      h('div',{class:'row'},h('button',{class:'primary',id:'drawBtn',onclick:()=>{ if(!session) startOutline(); else arm(!armed); }},'Draw outline'),h('button',{id:'tapBtn',onclick:startTap},'Tap corners')),
+      h('div',{id:'outCtl',style:'display:none'},h('div',{class:'small',id:'outInfo',style:'margin:4px 0'}),h('div',{class:'row'},h('button',{onclick:undoStroke},'Undo stroke'),h('button',{onclick:newPiece},'New shape'),h('button',{class:'primary',onclick:finishOutline},'Finish area'),h('button',{onclick:cancelOutline},'Cancel'))),
       h('div',{id:'tapCtl',style:'display:none'},h('div',{class:'row'},h('span',{id:'tapN',class:'fixed small'},'0 corners'),h('button',{onclick:undoCorner},'Undo point'),h('button',{class:'primary',onclick:finishTap},'Finish area'),h('button',{onclick:endTap},'Cancel'))),
-      h('div',{class:'small',id:'areaInfo'},'Draw with finger: the map freezes, drag one loop, let go. Tap corners: tap around the edge, zooming and moving the map as you like. Grey outlines are your other saved areas.'),
+      h('div',{class:'small',id:'areaInfo'},OUT_HELP),
       h('h2',null,'4. Street types'),
       h('label',{class:'chk'},h('input',{type:'checkbox',id:'tResi',checked:true}),' Residential and side streets'),
       h('label',{class:'chk'},h('input',{type:'checkbox',id:'tMain',checked:true}),' Main roads (primary, secondary, tertiary)'),
@@ -726,9 +777,9 @@ const ENGINE = (function(){
     try{
       const opts={resi:$('tResi').checked,main:$('tMain').checked,serv:$('tServ').checked,foot:$('tFoot').checked};
       nstat('Fetching streets from OpenStreetMap...');
-      const osm=await fetchOverpass(ENGINE.buildQuery(draft.poly,opts));
+      const osm=await fetchOverpass(ENGINE.buildQuery(draft.rings,opts));
       nstat('Building street network ('+osm.elements.length+' roads)...'); await tick();
-      const G=ENGINE.buildGraph(osm,draft.poly);
+      const G=ENGINE.buildGraph(osm,draft.rings);
       const names=new Set(G.edges.filter(e=>e.req).map(e=>e.name));
       if(!names.size) throw new Error('No streets found inside the circled area. Try another area or street types.');
       const streetM=G.edges.reduce((s,e)=>s+(e.req?e.len:0),0);
@@ -757,7 +808,7 @@ const ENGINE = (function(){
     if(!draft||!draft.pk) return;
     try{
       const id='a'+Date.now().toString(36)+Math.random().toString(36).slice(2,6);
-      const meta={id:id,name:name,created:new Date().toISOString(),lastWalked:null,poly:draft.poly,opts:draft.opts,start:draft.start,
+      const meta={id:id,name:name,created:new Date().toISOString(),lastWalked:null,poly:draft.rings[0],rings:draft.rings,opts:draft.opts,start:draft.start,
         totalM:draft.totalM,streetM:draft.streetM,nStreets:draft.nStreets,N:draft.pk.arcs.length,p:0};
       await dbPut('graphs',Object.assign({id:id},draft.pk));
       await dbPut('areas',meta);
