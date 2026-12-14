@@ -48,6 +48,22 @@ label.chk{display:block;margin:4px 0}
 .startpin{width:18px;height:18px;border-radius:50%;background:#18a957;border:3px solid #fff;box-shadow:0 0 0 2px #18a957}
 .gpsdot{width:16px;height:16px;border-radius:50%;background:#1f6feb;border:3px solid #fff;box-shadow:0 0 0 2px #1f6feb}
 .plabel{background:rgba(255,255,255,.85);border:0;box-shadow:none;font-weight:700;color:#374151}
+#counter{position:fixed;inset:0;z-index:3000;display:none;flex-direction:column;background:#0b1220;color:#fff;padding:max(10px,env(safe-area-inset-top)) 10px max(10px,env(safe-area-inset-bottom));-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;touch-action:manipulation}
+#counter.show{display:flex}
+#counter.flash{background:#fff}
+#cTop{display:flex;gap:8px}
+#cTop button{flex:1;padding:12px 6px}
+#cInfo{padding:8px 2px;font-size:14px;opacity:.9;text-align:center}
+#cBtn{flex:1;margin-top:2px;border:0;border-radius:18px;background:#1f6feb;color:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;touch-action:manipulation;-webkit-tap-highlight-color:transparent;padding:0}
+#cBtn:active{background:#1857b8}
+#counter.flash #cBtn{background:#fff;color:#1f6feb}
+#cNum{font-size:min(36vw,44vh);font-weight:800;line-height:1}
+#cLbl{font-size:18px;letter-spacing:.08em;opacity:.9;margin-top:6px}
+#cHist{position:absolute;inset:0;z-index:2;background:#0b1220;padding:max(10px,env(safe-area-inset-top)) 12px 12px;overflow:auto;display:none}
+#cHist .day{display:flex;align-items:center;gap:10px;padding:10px 4px;border-bottom:1px solid #26324a;font-size:17px}
+#cHist .day i{width:14px;height:14px;border-radius:50%;flex:none}
+#cHist .day span{flex:1}
+#cHist .day b{font-size:20px}
 @media (max-width:700px){
  #app{flex-direction:column-reverse}
  #panel{width:100%;height:auto;max-height:52%;border-right:0;border-top:1px solid #d5d9e0;border-radius:12px 12px 0 0;padding-bottom:max(12px,env(safe-area-inset-bottom))}
@@ -373,7 +389,7 @@ const ENGINE = (function(){
 
 <script>
 (function(){
-  const APP_VERSION='5';
+  const APP_VERSION='6';
   // self-update: if the server has a newer copy than the one this phone cached, load it
   try{
     fetch('index.html?_='+Date.now(),{cache:'no-store'}).then(r=>r.text()).then(t=>{
@@ -415,8 +431,12 @@ const ENGINE = (function(){
     if(_db) return _db;
     _db=new Promise((res,rej)=>{
       if(!window.indexedDB){rej(new Error('This browser cannot save data (private mode?).'));return;}
-      const r=indexedDB.open('streetwalker',1);
-      r.onupgradeneeded=()=>{const d=r.result; d.createObjectStore('areas',{keyPath:'id'}); d.createObjectStore('graphs',{keyPath:'id'});};
+      const r=indexedDB.open('streetwalker',2);
+      r.onupgradeneeded=()=>{const d=r.result;
+        if(!d.objectStoreNames.contains('areas')) d.createObjectStore('areas',{keyPath:'id'});
+        if(!d.objectStoreNames.contains('graphs')) d.createObjectStore('graphs',{keyPath:'id'});
+        if(!d.objectStoreNames.contains('drops')){ const st=d.createObjectStore('drops',{keyPath:'id',autoIncrement:true}); st.createIndex('areaId','areaId'); }
+      };
       r.onsuccess=()=>res(r.result); r.onerror=()=>rej(r.error);
     });
     return _db;
@@ -432,6 +452,9 @@ const ENGINE = (function(){
   const dbPut=(s,o)=>tx(s,'readwrite',st=>st.put(o));
   const dbDel=(s,k)=>tx(s,'readwrite',st=>st.delete(k));
   const dbAll=s=>tx(s,'readonly',st=>st.getAll());
+  const dbAdd=(s,o)=>tx(s,'readwrite',st=>st.add(o));
+  const dbDropsOf=id=>tx('drops','readonly',st=>st.index('areaId').getAll(id));
+  const dbDelDropsOf=id=>tx('drops','readwrite',st=>{const rq=st.index('areaId').openCursor(IDBKeyRange.only(id)); rq.onsuccess=()=>{const c=rq.result; if(c){c.delete();c.continue();}}; return rq;});
 
   // ---------- map
   const map=L.map('map',{preferCanvas:true,zoomControl:true}).setView([51.48,0.33],13);
@@ -458,6 +481,12 @@ const ENGINE = (function(){
     if(tapMode) endTap(); arm(false); leaveWalk(); view='home'; ml.clearLayers(); draft=null; map.off('click',onTap);
     let list=[];
     try{ list=await drawSavedOutlines(); }catch(e){ setPanel(h('h1',null,'Street Walker'),h('div',{class:'status err'},e.message)); return; }
+    let allDrops=[]; try{ allDrops=await dbAll('drops'); }catch(e){}
+    const tk=dayKey(new Date().toISOString()), dtot={}, dtod={};
+    allDrops.forEach(d=>{dtot[d.areaId]=(dtot[d.areaId]||0)+1; if(dayKey(d.t)===tk) dtod[d.areaId]=(dtod[d.areaId]||0)+1;});
+    const bAt=getBackupAt(), bDays=bAt?(Date.now()-new Date(bAt).getTime())/864e5:null;
+    const needBackup=list.length>0 && (bAt===null || bDays>2);
+    let persisted=null; try{ if(navigator.storage&&navigator.storage.persisted) persisted=await navigator.storage.persisted(); }catch(e){}
     const td=todayName().slice(0,3).toLowerCase();
     list.sort((a,b)=>{const ta=a.name.toLowerCase().startsWith(td)?0:1, tb=b.name.toLowerCase().startsWith(td)?0:1; return ta-tb||a.name.localeCompare(b.name);});
     const cards=list.map(a=>{
@@ -468,6 +497,7 @@ const ENGINE = (function(){
         h('div',{class:'name'},a.name,isToday?h('span',{class:'badge'},'TODAY'):null),
         h('div',{class:'bar'},h('i',{style:'width:'+pct+'%'})),
         h('div',{class:'small'},pct+'% done, '+fmtKm(a.totalM-doneM)+' to go of '+fmtKm(a.totalM)+'. '+a.nStreets+' streets. Last walked: '+fmtDate(a.lastWalked)),
+        h('div',{class:'small'},'Flyers posted: '+(dtot[a.id]||0)+' total, '+(dtod[a.id]||0)+' today'),
         h('div',{class:'row',style:'margin-top:8px'},
           h('button',{class:'primary',onclick:()=>openWalk(a.id)},fin?'Finished (open)':(a.p>0?'Resume':'Start')),
           h('button',{class:'fixed',onclick:()=>renameArea(a)},'Rename'),
@@ -478,13 +508,15 @@ const ENGINE = (function(){
       h('h1',null,'Street Walker'),
       h('div',{class:'small'},'Today is '+todayName()+'. Your saved areas keep your exact place in the route, so you can stop anywhere and carry on next time.'),
       h('div',{class:'row',style:'margin-top:8px'},h('button',{class:'primary',onclick:showNew},'+ New area')),
+      needBackup?h('div',{class:'status err'},(bAt===null?'No backup yet. ':'Last backup was '+Math.floor(bDays)+' days ago. ')+'Back up now so a lost phone or cleared browser cannot cost you your routes.',h('div',{class:'row',style:'margin-top:8px'},h('button',{class:'primary',onclick:exportAll},'Back up now'))):null,
       cards.length?cards:h('div',{class:'status'},'No areas yet. Press New area, circle one, plan it and save it.'),
-      h('h2',null,'Backup'),
+      h('h2',null,'Backup and safety'),
       h('div',{class:'small'},'Saved areas live in this browser on this device. Download a backup now and then (and to move areas between phone and computer).'),
       h('div',{class:'row',style:'margin-top:6px'},
-        h('button',{onclick:exportAll},'Download backup'),
+        h('button',{onclick:exportAll},'Back up now'),
         h('button',{onclick:()=>$('imp').click()},'Restore backup')),
-      h('div',{class:'small',style:'margin-top:14px'},'Version '+APP_VERSION+', 14 Dec 2026'),
+      h('div',{class:'small',style:'margin-top:10px'},'Last backup: '+(bAt?fmtDate(bAt):'never')+'. Browser storage protection: '+(persisted===true?'on':(persisted===false?'not granted by this phone':'unknown'))+'.'),
+      h('div',{class:'small',style:'margin-top:6px'},'Version '+APP_VERSION+', 14 Dec 2026'),
       h('input',{type:'file',id:'imp',accept:'.json,application/json',style:'display:none',onchange:e=>importAll(e.target.files[0])}));
     if(list.length){ const b=L.latLngBounds([]); list.forEach(a=>a.poly.forEach(p=>b.extend(p))); map.fitBounds(b,pad()); }
   }
@@ -497,19 +529,29 @@ const ENGINE = (function(){
     a.p=0; await dbPut('areas',a); showHome();
   }
   async function delArea(a){
-    if(!confirm('Delete "'+a.name+'" and its progress? This cannot be undone (unless you have a backup).')) return;
-    await dbDel('areas',a.id); await dbDel('graphs',a.id); showHome();
+    if(!confirm('Delete "'+a.name+'", its progress and its flyer counts? This cannot be undone (unless you have a backup).')) return;
+    await dbDel('areas',a.id); await dbDel('graphs',a.id); await dbDelDropsOf(a.id); showHome();
   }
   function download(name,text,type){
     const url=URL.createObjectURL(new Blob([text],{type:type||'application/json'}));
     const a=document.createElement('a'); a.href=url; a.download=name; document.body.append(a); a.click(); a.remove();
     setTimeout(()=>URL.revokeObjectURL(url),3000);
   }
+  const getBackupAt=()=>{try{return localStorage.getItem('swBackupAt');}catch(e){return null;}};
   async function exportAll(){
-    const areas=await dbAll('areas'), graphs=await dbAll('graphs');
+    const areas=await dbAll('areas'), graphs=await dbAll('graphs'), drops=await dbAll('drops');
     if(!areas.length){toast('Nothing to back up yet.');return;}
-    download('street-walker-backup-'+new Date().toISOString().slice(0,10)+'.json',JSON.stringify({sw:1,areas:areas,graphs:graphs}));
-    toast('Backup downloaded.');
+    const json=JSON.stringify({sw:2,areas:areas,graphs:graphs,drops:drops});
+    const name='street-walker-backup-'+new Date().toISOString().slice(0,10)+'.json';
+    const mark=()=>{try{localStorage.setItem('swBackupAt',new Date().toISOString());}catch(e){}};
+    try{
+      const file=new File([json],name,{type:'application/json'});
+      if(navigator.canShare && navigator.canShare({files:[file]})){
+        try{ await navigator.share({files:[file],title:'Street Walker backup'}); mark(); toast('Backup saved. Keep it in Files or iCloud.'); showHome(); return; }
+        catch(e){ if(e&&e.name==='AbortError') return; }
+      }
+    }catch(e){}
+    download(name,json); mark(); toast('Backup downloaded.'); showHome();
   }
   async function importAll(file){
     if(!file) return;
@@ -519,6 +561,7 @@ const ENGINE = (function(){
       if(!confirm('Restore '+j.areas.length+' area(s)? Areas with the same ID on this device will be replaced by the backup copy.')) return;
       for(const a of j.areas) await dbPut('areas',a);
       for(const g of j.graphs) await dbPut('graphs',g);
+      if(j.drops){ for(const a of j.areas) await dbDelDropsOf(a.id); for(const d of j.drops){ const x=Object.assign({},d); delete x.id; await dbAdd('drops',x); } }
       toast('Restored '+j.areas.length+' area(s).'); showHome();
     }catch(e){toast('Restore failed: '+e.message,6000);}
   }
@@ -728,11 +771,14 @@ const ENGINE = (function(){
       if(!meta||!g) throw new Error('Saved route not found.');
       leaveWalk(); view='walk'; ml.clearLayers(); faint.clearLayers();
       const M=ENGINE.unpack(g);
-      W={meta:meta,M:M,p:Math.min(meta.p||0,M.N),hist:[],auto:true,startP:Math.min(meta.p||0,M.N),gps:null,gpsDot:null,gpsAcc:null};
+      let drops=[]; try{ drops=await dbDropsOf(id); }catch(e){}
+      W={drops:drops,meta:meta,M:M,p:Math.min(meta.p||0,M.N),hist:[],auto:true,startP:Math.min(meta.p||0,M.N),gps:null,gpsDot:null,gpsAcc:null};
       W.done=L.polyline([],{color:'#9ca3af',weight:3,opacity:.85,interactive:false}).addTo(ml);
       W.rest=L.polyline([],{color:'#1f6feb',weight:3,opacity:.45,interactive:false}).addTo(ml);
       W.ahead=L.polyline([],{color:'#e6194b',weight:6,opacity:.9,interactive:false}).addTo(ml);
       W.pin=L.marker([0,0],{interactive:false,icon:L.divIcon({className:'',html:'<div class="startpin"></div>',iconSize:[18,18],iconAnchor:[9,9]})}).addTo(ml);
+      W.dropLayer=L.layerGroup().addTo(ml);
+      drawDrops();
       map.on('click',onTap);
       buildWalkPanel();
       refresh(true);
@@ -748,6 +794,7 @@ const ENGINE = (function(){
     flushSave();
     if(watchId!=null){navigator.geolocation.clearWatch(watchId);watchId=null;}
     if(wake){try{wake.release();}catch(e){} wake=null;}
+    const cn=$('counter'); if(cn) cn.classList.remove('show');
     W=null; map.off('click',onTap);
   }
   async function requestWake(){
@@ -767,7 +814,9 @@ const ENGINE = (function(){
       h('div',{id:'wNext',class:'small',style:'margin-top:4px'}),
       h('div',{class:'bar',style:'margin-top:10px'},h('i',{id:'wBar',style:'width:0'})),
       h('div',{id:'wProg',class:'small'}),
-      h('div',{class:'row big',style:'margin-top:10px'},
+      h('div',{class:'row big',style:'margin-top:10px'},h('button',{class:'primary',style:'padding:16px',onclick:showCounter},'FLYER COUNTER')),
+      h('div',{id:'wFly',class:'small',style:'text-align:center;margin-bottom:6px'}),
+      h('div',{class:'row big'},
         h('button',{onclick:()=>stepJump(-1)},'< Prev street'),
         h('button',{class:'primary',onclick:()=>stepJump(1)},'Next street >')),
       h('div',{class:'row'},
@@ -806,6 +855,7 @@ const ENGINE = (function(){
     const sess=done-M.cum[Math.min(W.startP,n)];
     $('wProg').textContent=Math.round(100*done/Math.max(1,tot))+'% done. '+fmtKm(tot-done)+' to go. This session: '+fmtKm(Math.max(0,sess))+'.';
     $('wUndo').disabled=!W.hist.length;
+    const tkk=dayKey(new Date().toISOString()); $('wFly').textContent='Flyers: '+W.drops.length+' total, '+W.drops.filter(d=>dayKey(d.t)===tkk).length+' today';
     $('wAuto').textContent='Auto-track: '+(W.auto?'ON':'OFF');
     gpsInfo();
   }
@@ -833,7 +883,7 @@ const ENGINE = (function(){
     if(!navigator.geolocation){$('wGps').textContent='GPS not available here. Use tap-to-set and the street buttons.';return;}
     watchId=navigator.geolocation.watchPosition(pos=>{
       if(!W) return;
-      const c=pos.coords; W.gps={lat:c.latitude,lon:c.longitude,acc:c.accuracy};
+      const c=pos.coords; W.gps={lat:c.latitude,lon:c.longitude,acc:c.accuracy,ts:Date.now()};
       if(!W.gpsDot){
         W.gpsDot=L.marker([c.latitude,c.longitude],{interactive:false,icon:L.divIcon({className:'',html:'<div class="gpsdot"></div>',iconSize:[16,16],iconAnchor:[8,8]})}).addTo(ml);
         W.gpsAcc=L.circle([c.latitude,c.longitude],{radius:c.accuracy,color:'#1f6feb',weight:1,fillOpacity:.08,interactive:false}).addTo(ml);
@@ -867,6 +917,86 @@ const ENGINE = (function(){
     dbPut('areas',W.meta).catch(e=>toast('Could not save progress: '+e.message,6000));
   }
 
+  // ---------- FLYER COUNTER
+  const DAYCOL=['#e6194b','#3cb44b','#4363d8','#f58231','#911eb4','#008080','#9a6324','#800000','#808000','#000075'];
+  const dayKey=iso=>new Date(iso).toLocaleDateString('en-CA',{timeZone:'Europe/London'});
+  const dayLabel=k=>new Date(k+'T12:00:00Z').toLocaleDateString('en-GB',{weekday:'short',day:'numeric',month:'short',year:'numeric',timeZone:'UTC'});
+  function dayStats(drops){
+    const m=new Map(); for(const d of drops){const k=dayKey(d.t); m.set(k,(m.get(k)||0)+1);}
+    return [...m.keys()].sort().map((k,i)=>({key:k,n:m.get(k),color:DAYCOL[i%DAYCOL.length]}));
+  }
+  function dropColor(k){const st=dayStats(W.drops); const f=st.find(x=>x.key===k); return f?f.color:DAYCOL[0];}
+  function drawDrops(){
+    if(!W||!W.dropLayer) return; W.dropLayer.clearLayers();
+    const cols={}; dayStats(W.drops).forEach(x=>{cols[x.key]=x.color;});
+    W.drops.slice(-8000).forEach(d=>{ if(d.lat==null) return;
+      L.circleMarker([d.lat,d.lon],{radius:3,weight:1,color:'#fff',fillColor:cols[dayKey(d.t)]||'#e6194b',fillOpacity:.95,interactive:false}).addTo(W.dropLayer); });
+  }
+  let ac=null, lastTapAt=0;
+  function unlockAudio(){ try{ ac=ac||new (window.AudioContext||window.webkitAudioContext)(); if(ac.state==='suspended') ac.resume(); const o=ac.createOscillator(), g=ac.createGain(); g.gain.value=0.0001; o.connect(g); g.connect(ac.destination); o.start(); o.stop(ac.currentTime+0.02); }catch(e){} }
+  function beep(){
+    try{
+      ac=ac||new (window.AudioContext||window.webkitAudioContext)(); if(ac.state==='suspended') ac.resume();
+      const o=ac.createOscillator(), g=ac.createGain(), t=ac.currentTime;
+      o.type='sine'; o.frequency.value=880; g.gain.setValueAtTime(0.0001,t); g.gain.exponentialRampToValueAtTime(0.6,t+0.01); g.gain.exponentialRampToValueAtTime(0.0001,t+0.13);
+      o.connect(g); g.connect(ac.destination); o.start(t); o.stop(t+0.15);
+    }catch(e){}
+  }
+  function ensureCounter(){
+    let c=$('counter'); if(c) return c;
+    c=h('div',{id:'counter',oncontextmenu:e=>e.preventDefault()},
+      h('div',{id:'cTop'},h('button',{onclick:hideCounter},'< Map'),h('button',{id:'cUndo',onclick:undoDrop},'Undo last'),h('button',{onclick:showHistory},'History')),
+      h('div',{id:'cInfo'}),
+      h('button',{id:'cBtn'},h('div',{id:'cNum'}),h('div',{id:'cLbl'},'TAP FOR EACH FLYER')),
+      h('div',{id:'cHist'}));
+    document.body.append(c);
+    $('cBtn').addEventListener('pointerdown',e=>{e.preventDefault(); tapFlyer();});
+    return c;
+  }
+  function showCounter(){ if(!W) return; ensureCounter().classList.add('show'); $('cHist').style.display='none'; renderCounter();  unlockAudio(); }
+  function hideCounter(){ const c=$('counter'); if(c) c.classList.remove('show'); if(W) refresh(false); }
+  function renderCounter(){
+    if(!W) return;
+    const tk=dayKey(new Date().toISOString()), today=W.drops.filter(d=>dayKey(d.t)===tk).length;
+    $('cNum').textContent=today;
+    const fresh=W.gps&&Date.now()-W.gps.ts<30000;
+    $('cInfo').textContent=W.meta.name+': '+W.drops.length+' flyers in total. Today, '+dayLabel(tk)+': '+today+'.'+(fresh?'':' (No GPS fix right now: counts still save, without a pin.)');
+    $('cUndo').disabled=!W.drops.length;
+  }
+  function tapFlyer(){
+    const now=Date.now(); if(!W||now-lastTapAt<120) return; lastTapAt=now;
+    beep(); try{ if(navigator.vibrate) navigator.vibrate(40); }catch(e){}
+    const c=$('counter'); c.classList.add('flash'); setTimeout(()=>c.classList.remove('flash'),130);
+    const g=W.gps&&now-W.gps.ts<30000?W.gps:null;
+    const d={areaId:W.meta.id,t:new Date().toISOString(),lat:g?+g.lat.toFixed(6):null,lon:g?+g.lon.toFixed(6):null,acc:g?Math.round(g.acc):null,p:W.p};
+    W.drops.push(d);
+    if(g) L.circleMarker([d.lat,d.lon],{radius:3,weight:1,color:'#fff',fillColor:dropColor(dayKey(d.t)),fillOpacity:.95,interactive:false}).addTo(W.dropLayer);
+    renderCounter();
+    const rec=Object.assign({},d);
+    d._saving=dbAdd('drops',rec).then(id=>{d.id=id;}).catch(e=>toast('Could not save that count: '+e.message,6000));
+  }
+  async function undoDrop(){
+    if(!W||!W.drops.length) return;
+    const d=W.drops.pop(); try{ await d._saving; if(d.id!=null) await dbDel('drops',d.id); }catch(e){}
+    drawDrops(); renderCounter(); toast('Removed the last count.');
+  }
+  function showHistory(){
+    const hst=$('cHist'); hst.replaceChildren();
+    const st=dayStats(W.drops).reverse();
+    const kids=[h('div',{class:'row'},h('button',{onclick:()=>{hst.style.display='none';}},'< Back'),h('button',{onclick:csvDrops},'Download CSV')),
+      h('div',{style:'font-size:22px;font-weight:800;margin:10px 4px'},W.meta.name+': '+W.drops.length+' flyers')]
+      .concat(st.length?st.map(x=>h('div',{class:'day'},h('i',{style:'background:'+x.color}),h('span',null,dayLabel(x.key)),h('b',null,x.n))):[h('div',{style:'padding:10px;opacity:.8'},'No flyers counted yet.')])
+      .concat([h('div',{style:'padding:10px 4px;font-size:13px;opacity:.7'},'The dots on the map use the same colour for each day.')]);
+    kids.forEach(k=>hst.append(k));
+    hst.style.display='block';
+  }
+  function csvDrops(){
+    const rows=['date,time,latitude,longitude,gps_accuracy_m,route_position'];
+    W.drops.forEach(d=>{const dt=new Date(d.t); rows.push([dayKey(d.t),dt.toLocaleTimeString('en-GB',{timeZone:'Europe/London'}),d.lat==null?'':d.lat,d.lon==null?'':d.lon,d.acc==null?'':d.acc,d.p].join(','));});
+    download('flyers-'+W.meta.name.replace(/[^A-Za-z0-9 _-]/g,'')+'.csv',rows.join('\n'),'text/csv');
+  }
+
+  try{ if(navigator.storage&&navigator.storage.persist) navigator.storage.persist(); }catch(e){}
   showHome();
 })();
 </script>
