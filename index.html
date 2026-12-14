@@ -394,7 +394,7 @@ const ENGINE = (function(){
 
 <script>
 (function(){
-  const APP_VERSION='12';
+  const APP_VERSION='13';
   // self-update: if the server has a newer copy than the one this phone cached, load it
   try{
     fetch('index.html?_='+Date.now(),{cache:'no-store'}).then(r=>r.text()).then(t=>{
@@ -944,23 +944,8 @@ const ENGINE = (function(){
   function centre(){
     if(W.gps) map.setView([W.gps.lat,W.gps.lon],Math.max(map.getZoom(),17)); else map.setView(W.pin.getLatLng(),Math.max(map.getZoom(),17));
   }
-  // Tap a flyer dot: popup with how many flyers are in that bubble (dots within 20 px of each other on screen), split by day.
-  function tapDrops(e){
-    const pts=W.drops.filter(d=>d.lat!=null).map(d=>({d:d,pt:map.latLngToContainerPoint([d.lat,d.lon])}));
-    if(!pts.length) return false;
-    const tp=map.latLngToContainerPoint(e.latlng); let best=null, bd=Infinity;
-    for(const q of pts){ const x=Math.hypot(q.pt.x-tp.x,q.pt.y-tp.y); if(x<bd){bd=x;best=q;} }
-    if(bd>28) return false;
-    const grp=pts.filter(q=>Math.hypot(q.pt.x-best.pt.x,q.pt.y-best.pt.y)<=20);
-    const by=new Map(); grp.forEach(q=>{const k=dayKey(q.d.t); by.set(k,(by.get(k)||0)+1);});
-    const lines=[...by.entries()].sort().map(en=>'<div>'+dayLabel(en[0])+': <b>'+en[1]+'</b></div>').join('');
-    L.popup({closeButton:true,autoPan:false}).setLatLng([best.d.lat,best.d.lon])
-      .setContent('<div style="font-size:18px"><b>'+grp.length+'</b> flyer'+(grp.length===1?'':'s')+' here</div><div style="font-size:14px">'+lines+'</div>').openOn(map);
-    return true;
-  }
   function onTap(e){
     if(!W) return;
-    if(tapDrops(e)) return;
     if(armed) return;
     const j=ENGINE.nearestArc(W.M,W.p,e.latlng.lat,e.latlng.lng,80);
     if(j<0){toast('No route near there. Tap closer to a street on the route.');return;}
@@ -1013,11 +998,30 @@ const ENGINE = (function(){
     return [...m.keys()].sort().map((k,i)=>({key:k,n:m.get(k),color:DAYCOL[i%DAYCOL.length]}));
   }
   function dropColor(k){const st=dayStats(W.drops); const f=st.find(x=>x.key===k); return f?f.color:DAYCOL[0];}
+  // Flyer bubbles: every flyer belongs to exactly ONE bubble (flyers within 15 m of a bubble's centre join it). The number on the bubble is its count; tap it for the split by day.
+  const CL_R=15;
+  function bubbleIcon(c){
+    const sz=26+Math.min(26,Math.round(Math.sqrt(c.n)*3));
+    return L.divIcon({className:'',iconSize:[sz,sz],html:'<div style="width:'+sz+'px;height:'+sz+'px;border-radius:50%;background:'+c.col+';border:2px solid #fff;color:#fff;font:700 '+(sz>38?15:13)+'px/'+(sz-4)+'px system-ui;text-align:center;box-shadow:0 1px 4px rgba(0,0,0,.45)">'+c.n+'</div>'});
+  }
+  function bubblePopup(c){
+    const lines=[...c.days.entries()].sort().map(en=>'<div>'+dayLabel(en[0])+': <b>'+en[1]+'</b></div>').join('');
+    return '<div style="font-size:18px"><b>'+c.n+'</b> flyer'+(c.n===1?'':'s')+' in this bubble</div><div style="font-size:14px">'+lines+'</div>';
+  }
+  function placeDrop(d){
+    if(!W||!W.cl||d.lat==null) return;
+    let best=null, bd=CL_R;
+    for(const c of W.cl){ const x=ENGINE.mdist(c.lat,c.lon,d.lat,d.lon); if(x<=bd){bd=x;best=c;} }
+    const k=dayKey(d.t);
+    if(!best){ best={lat:d.lat,lon:d.lon,n:0,days:new Map(),col:'#e6194b',mk:null}; W.cl.push(best); }
+    best.lat=(best.lat*best.n+d.lat)/(best.n+1); best.lon=(best.lon*best.n+d.lon)/(best.n+1);
+    best.n++; best.days.set(k,(best.days.get(k)||0)+1); if(!W.cols||!W.cols[k]){ W.cols={}; dayStats(W.drops).forEach(x=>{W.cols[x.key]=x.color;}); } best.col=W.cols[k]||'#e6194b';
+    if(best.mk){ best.mk.setLatLng([best.lat,best.lon]); best.mk.setIcon(bubbleIcon(best)); }
+    else { best.mk=L.marker([best.lat,best.lon],{icon:bubbleIcon(best),keyboard:false}).addTo(W.dropLayer); best.mk.on('click',()=>{ L.popup({autoPan:false}).setLatLng(best.mk.getLatLng()).setContent(bubblePopup(best)).openOn(map); }); }
+  }
   function drawDrops(){
-    if(!W||!W.dropLayer) return; W.dropLayer.clearLayers();
-    const cols={}; dayStats(W.drops).forEach(x=>{cols[x.key]=x.color;});
-    W.drops.slice(-8000).forEach(d=>{ if(d.lat==null) return;
-      L.circleMarker([d.lat,d.lon],{radius:3,weight:1,color:'#fff',fillColor:cols[dayKey(d.t)]||'#e6194b',fillOpacity:.95,interactive:false}).addTo(W.dropLayer); });
+    if(!W||!W.dropLayer) return; W.dropLayer.clearLayers(); W.cl=[]; W.cols=null;
+    W.drops.forEach(placeDrop);
   }
   let ac=null, lastTapAt=0;
   function unlockAudio(){ try{ ac=ac||new (window.AudioContext||window.webkitAudioContext)(); if(ac.state==='suspended') ac.resume(); const o=ac.createOscillator(), g=ac.createGain(); g.gain.value=0.0001; o.connect(g); g.connect(ac.destination); o.start(); o.stop(ac.currentTime+0.02); }catch(e){} }
@@ -1057,7 +1061,7 @@ const ENGINE = (function(){
     const g=W.gps&&now-W.gps.ts<30000?W.gps:null;
     const d={areaId:W.meta.id,t:new Date().toISOString(),lat:g?+g.lat.toFixed(6):null,lon:g?+g.lon.toFixed(6):null,acc:g?Math.round(g.acc):null,p:W.p};
     W.drops.push(d);
-    if(g) L.circleMarker([d.lat,d.lon],{radius:3,weight:1,color:'#fff',fillColor:dropColor(dayKey(d.t)),fillOpacity:.95,interactive:false}).addTo(W.dropLayer);
+    placeDrop(d);
     renderCounter();
     const rec=Object.assign({},d);
     d._saving=dbAdd('drops',rec).then(id=>{d.id=id;}).catch(e=>toast('Could not save that count: '+e.message,6000));
