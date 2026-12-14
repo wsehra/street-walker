@@ -75,7 +75,7 @@ label.chk{display:block;margin:4px 0}
 <body>
 <div id="app">
  <aside id="panel"></aside>
- <div id="map"><canvas id="lasso"></canvas><div id="toast"></div></div>
+ <div id="map"><div id="toast"></div></div>
 </div>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
@@ -332,13 +332,13 @@ const ENGINE = (function(){
     return {lat:lat,lon:lon,edges:edges,names:names,arcs:Array.from(R.arcs)};
   }
   function unpack(pk){
-    const N=pk.arcs.length, from=new Int32Array(N), to=new Int32Array(N), len=new Float64Array(N), nm=new Int32Array(N), cum=new Float64Array(N+1);
+    const N=pk.arcs.length, from=new Int32Array(N), to=new Int32Array(N), len=new Float64Array(N), nm=new Int32Array(N), eid=new Int32Array(N), cum=new Float64Array(N+1);
     for(let i=0;i<N;i++){
       const a=pk.arcs[i], e=pk.edges[a>>1], d=a&1;
-      from[i]=d?e[1]:e[0]; to[i]=d?e[0]:e[1]; len[i]=e[2]; nm[i]=e[3]; cum[i+1]=cum[i]+len[i];
+      from[i]=d?e[1]:e[0]; to[i]=d?e[0]:e[1]; len[i]=e[2]; nm[i]=e[3]; eid[i]=a>>1; cum[i+1]=cum[i]+len[i];
     }
     const stepStart=[]; for(let i=0;i<N;i++) if(i===0||nm[i]!==nm[i-1]) stepStart.push(i);
-    return {N:N,from:from,to:to,len:len,nm:nm,cum:cum,lat:pk.lat,lon:pk.lon,names:pk.names,stepStart:stepStart};
+    return {N:N,from:from,to:to,len:len,nm:nm,eid:eid,cum:cum,lat:pk.lat,lon:pk.lon,names:pk.names,stepStart:stepStart};
   }
   function stepIdx(M,p){
     if(p>=M.N) return M.stepStart.length-1;
@@ -394,7 +394,7 @@ const ENGINE = (function(){
 
 <script>
 (function(){
-  const APP_VERSION='13';
+  const APP_VERSION='15';
   // self-update: if the server has a newer copy than the one this phone cached, load it
   try{
     fetch('index.html?_='+Date.now(),{cache:'no-store'}).then(r=>r.text()).then(t=>{
@@ -436,10 +436,11 @@ const ENGINE = (function(){
     if(_db) return _db;
     _db=new Promise((res,rej)=>{
       if(!window.indexedDB){rej(new Error('This browser cannot save data (private mode?).'));return;}
-      const r=indexedDB.open('streetwalker',2);
+      const r=indexedDB.open('streetwalker',3);
       r.onupgradeneeded=()=>{const d=r.result;
         if(!d.objectStoreNames.contains('areas')) d.createObjectStore('areas',{keyPath:'id'});
         if(!d.objectStoreNames.contains('graphs')) d.createObjectStore('graphs',{keyPath:'id'});
+        if(!d.objectStoreNames.contains('roads')) d.createObjectStore('roads',{keyPath:'id'});
         if(!d.objectStoreNames.contains('drops')){ const st=d.createObjectStore('drops',{keyPath:'id',autoIncrement:true}); st.createIndex('areaId','areaId'); }
       };
       r.onsuccess=()=>res(r.result); r.onerror=()=>rej(r.error);
@@ -475,6 +476,7 @@ const ENGINE = (function(){
     faint.clearLayers();
     return dbAll('areas').then(list=>{
       list.forEach(a=>{ if(a.id===skipId) return;
+        if(!a.rings&&!a.poly){ if(a.bbox){ const rc=L.rectangle(a.bbox,{color:'#6b7280',weight:1.5,fillOpacity:.05,interactive:false}); rc.bindTooltip(a.name,{permanent:true,direction:'center',className:'plabel'}); rc.addTo(faint); } return; }
         (a.rings||[a.poly]).forEach((r,i)=>{ const pg=L.polygon(r,{color:'#6b7280',weight:1.5,fillOpacity:.05,interactive:false}); if(i===0) pg.bindTooltip(a.name,{permanent:true,direction:'center',className:'plabel'}); pg.addTo(faint); });
       });
       return list;
@@ -483,7 +485,7 @@ const ENGINE = (function(){
 
   // ---------- HOME
   async function showHome(){
-    session=false; strokes=[]; pieces=[]; outLayer=null; if(tapMode) endTap(); arm(false); leaveWalk(); view='home'; ml.clearLayers(); draft=null; map.off('click',onTap);
+    leaveWalk(); view='home'; ml.clearLayers(); map.off('click',onTap);
     let list=[];
     try{ list=await drawSavedOutlines(); }catch(e){ setPanel(h('h1',null,'Street Walker'),h('div',{class:'status err'},e.message)); return; }
     let allDrops=[]; try{ allDrops=await dbAll('drops'); }catch(e){}
@@ -496,25 +498,25 @@ const ENGINE = (function(){
     list.sort((a,b)=>{const ta=a.name.toLowerCase().startsWith(td)?0:1, tb=b.name.toLowerCase().startsWith(td)?0:1; return ta-tb||a.name.localeCompare(b.name);});
     const cards=list.map(a=>{
       const isToday=a.name.toLowerCase().startsWith(td);
-      const pct=a.N?Math.round(100*a.p/a.N):0, doneM=a.totalM*(a.N?a.p/a.N:0);
-      const fin=a.N&&a.p>=a.N;
+      const tt=a.tickTotal||0, doneM=a.tickDone||0, pct=tt?Math.round(100*doneM/tt):0, nd=(a.doneRoads||[]).length;
+      const fin=tt&&doneM>=tt-1;
       return h('div',{class:'card'+(isToday?' today':'')},
         h('div',{class:'name'},a.name,isToday?h('span',{class:'badge'},'TODAY'):null),
         h('div',{class:'bar'},h('i',{style:'width:'+pct+'%'})),
-        h('div',{class:'small'},pct+'% done, '+fmtKm(a.totalM-doneM)+' to go of '+fmtKm(a.totalM)+'. '+a.nStreets+' streets. Last walked: '+fmtDate(a.lastWalked)),
+        h('div',{class:'small'},(a.nRoads?(pct+'% done ('+nd+' of '+a.nRoads+' roads ticked), '+fmtKm(tt-doneM)+' to go of '+fmtKm(tt)):(a.N?'Open it to start ticking roads':'No roads added yet'))+'. Last opened: '+fmtDate(a.lastWalked)),
         h('div',{class:'small'},'Flyers posted: '+(dtot[a.id]||0)+' total, '+(dtod[a.id]||0)+' today'),
         h('div',{class:'row',style:'margin-top:8px'},
-          h('button',{class:'primary',onclick:()=>openWalk(a.id)},fin?'Finished (open)':(a.p>0?'Resume':'Start')),
+          h('button',{class:'primary',onclick:()=>openWalk(a.id)},fin?'Finished (open)':((a.nRoads||a.N)?(nd>0?'Resume':'Open'):'Add roads')),
           h('button',{class:'fixed',onclick:()=>renameArea(a)},'Rename'),
           h('button',{class:'fixed',onclick:()=>restart(a)},'Start over'),
           h('button',{class:'fixed danger',onclick:()=>delArea(a)},'Delete')));
     });
     setPanel(
       h('h1',null,'Street Walker'),
-      h('div',{class:'small'},'Today is '+todayName()+'. Your saved areas keep your exact place in the route, so you can stop anywhere and carry on next time.'),
-      h('div',{class:'row',style:'margin-top:8px'},h('button',{class:'primary',onclick:showNew},'+ New area')),
+      h('div',{class:'small'},'Today is '+todayName()+'. Open a day, tap a road and press Mark done. Your ticks and roads are saved, so you can carry on next time.'),
+      h('div',{class:'row',style:'margin-top:8px'},h('button',{class:'primary',onclick:showNewDay},'+ New day')),
       needBackup?h('div',{class:'status err'},(bAt===null?'No backup yet. ':'Last backup was '+Math.floor(bDays)+' days ago. ')+'Back up now so a lost phone or cleared browser cannot cost you your routes.',h('div',{class:'row',style:'margin-top:8px'},h('button',{class:'primary',onclick:exportAll},'Back up now'))):null,
-      cards.length?cards:h('div',{class:'status'},'No areas yet. Press New area, circle one, plan it and save it.'),
+      cards.length?cards:h('div',{class:'status'},'No days yet. Press New day, then add the roads for it by tapping them on the map.'),
       h('h2',null,'Backup and safety'),
       h('div',{class:'small'},'Saved areas live in this browser on this device. Download a backup now and then (and to move areas between phone and computer).'),
       h('div',{class:'row',style:'margin-top:6px'},
@@ -523,7 +525,7 @@ const ENGINE = (function(){
       h('div',{class:'small',style:'margin-top:10px'},'Last backup: '+(bAt?fmtDate(bAt):'never')+'. Browser storage protection: '+(persisted===true?'on':(persisted===false?'not granted by this phone':'unknown'))+'.'),
       h('div',{class:'small',style:'margin-top:6px'},'Version '+APP_VERSION+', 14 Dec 2026'),
       h('input',{type:'file',id:'imp',accept:'.json,application/json',style:'display:none',onchange:e=>importAll(e.target.files[0])}));
-    if(list.length){ const b=L.latLngBounds([]); list.forEach(a=>(a.rings||[a.poly]).forEach(r=>r.forEach(p=>b.extend(p)))); map.fitBounds(b,pad()); }
+    if(list.length){ const b=L.latLngBounds([]); list.forEach(a=>{ if(a.rings||a.poly) (a.rings||[a.poly]).forEach(r=>r.forEach(p=>b.extend(p))); else if(a.bbox){ b.extend(a.bbox[0]); b.extend(a.bbox[1]); } }); if(b.isValid()) map.fitBounds(b,pad()); }
   }
   async function renameArea(a){
     const n=prompt('New name',a.name); if(!n||!n.trim()) return;
@@ -531,11 +533,11 @@ const ENGINE = (function(){
   }
   async function restart(a){
     if(!confirm('Start "'+a.name+'" again from the very beginning? Your progress will be reset.')) return;
-    a.p=0; await dbPut('areas',a); showHome();
+    a.doneRoads=[]; a.tickDone=0; await dbPut('areas',a); showHome();
   }
   async function delArea(a){
     if(!confirm('Delete "'+a.name+'", its progress and its flyer counts? This cannot be undone (unless you have a backup).')) return;
-    await dbDel('areas',a.id); await dbDel('graphs',a.id); await dbDelDropsOf(a.id); showHome();
+    await dbDel('areas',a.id); await dbDel('graphs',a.id); try{ await dbDel('roads',a.id); }catch(e){} await dbDelDropsOf(a.id); showHome();
   }
   function download(name,text,type){
     const url=URL.createObjectURL(new Blob([text],{type:type||'application/json'}));
@@ -544,9 +546,9 @@ const ENGINE = (function(){
   }
   const getBackupAt=()=>{try{return localStorage.getItem('swBackupAt');}catch(e){return null;}};
   async function exportAll(){
-    const areas=await dbAll('areas'), graphs=await dbAll('graphs'), drops=await dbAll('drops');
+    const areas=await dbAll('areas'), graphs=await dbAll('graphs'), drops=await dbAll('drops'), roadsets=await dbAll('roads');
     if(!areas.length){toast('Nothing to back up yet.');return;}
-    const json=JSON.stringify({sw:2,areas:areas,graphs:graphs,drops:drops});
+    const json=JSON.stringify({sw:3,areas:areas,graphs:graphs,drops:drops,roadsets:roadsets});
     const name='street-walker-backup-'+new Date().toISOString().slice(0,10)+'.json';
     const mark=()=>{try{localStorage.setItem('swBackupAt',new Date().toISOString());}catch(e){}};
     try{
@@ -562,206 +564,26 @@ const ENGINE = (function(){
     if(!file) return;
     try{
       const j=JSON.parse(await file.text());
-      if(!j.sw||!j.areas||!j.graphs) throw new Error('That is not a Street Walker backup.');
+      if(!j.sw||!j.areas) throw new Error('That is not a Street Walker backup.');
       if(!confirm('Restore '+j.areas.length+' area(s)? Areas with the same ID on this device will be replaced by the backup copy.')) return;
       for(const a of j.areas) await dbPut('areas',a);
-      for(const g of j.graphs) await dbPut('graphs',g);
+      for(const g of (j.graphs||[])) await dbPut('graphs',g);
+      for(const g of (j.roadsets||[])) await dbPut('roads',g);
       if(j.drops){ for(const a of j.areas) await dbDelDropsOf(a.id); for(const d of j.drops){ const x=Object.assign({},d); delete x.id; await dbAdd('drops',x); } }
       toast('Restored '+j.areas.length+' area(s).'); showHome();
     }catch(e){toast('Restore failed: '+e.message,6000);}
   }
 
-  // ---------- NEW AREA (draw, plan, save)
-  const cv=$('lasso'), ctx=cv.getContext('2d');
-  let pts=[], lls=[], drawing=false, armed=false, session=false, strokes=[], pieces=[], outLayer=null;
-  // while drawing, the map is frozen and none of the touches reach it
-  ['mousedown','mousemove','mouseup','dblclick','wheel','click','contextmenu'].forEach(ev=>cv.addEventListener(ev,e=>e.stopPropagation()));
-  function freezeMap(on){
-    ['dragging','touchZoom','doubleClickZoom','scrollWheelZoom','boxZoom','keyboard'].forEach(k=>{ if(map[k]) on?map[k].disable():map[k].enable(); });
-  }
-  function arm(on){
-    if(on&&tapMode) endTap();
-    armed=on; cv.style.display=on?'block':'none'; freezeMap(on); drawing=false;
-    const b=$('drawBtn');
-    if(on){
-      cv.width=$('map').clientWidth; cv.height=$('map').clientHeight; ctx.clearRect(0,0,cv.width,cv.height);
-      ctx.font='bold 16px system-ui,sans-serif'; ctx.textAlign='center'; ctx.fillStyle='rgba(31,111,235,.9)';
-      ctx.fillRect(cv.width/2-150,cv.height-60,300,34); ctx.fillStyle='#fff'; ctx.fillText('Map is locked. Trace the edge, lift to pause.',cv.width/2,cv.height-37);
-      if(b)b.textContent='Drawing: lift your finger to pause';
-    } else if(b) b.textContent=session?'Draw next part':'Draw outline';
-  }
-  document.addEventListener('keydown',e=>{if(e.key==='Escape'&&armed){arm(false);}});
-  function down(x,y){drawing=true;pts=[];lls=[];ctx.clearRect(0,0,cv.width,cv.height);addXY(x,y);}
-  function end(){if(drawing){drawing=false;finishLasso();}}
-  // touch (phone): handled directly so the page and the map can never take the gesture
-  cv.addEventListener('touchstart',e=>{e.preventDefault();e.stopPropagation();const t=e.touches[0];if(t)down(t.clientX,t.clientY);},{passive:false});
-  cv.addEventListener('touchmove',e=>{e.preventDefault();e.stopPropagation();const t=e.touches[0];if(drawing&&t){addXY(t.clientX,t.clientY);redrawLasso();}},{passive:false});
-  cv.addEventListener('touchend',e=>{e.preventDefault();e.stopPropagation();end();},{passive:false});
-  cv.addEventListener('touchcancel',e=>{e.preventDefault();e.stopPropagation();end();},{passive:false});
-  // mouse (computer)
-  cv.addEventListener('pointerdown',e=>{if(e.pointerType!=='mouse')return;try{cv.setPointerCapture(e.pointerId);}catch(x){} down(e.clientX,e.clientY);});
-  cv.addEventListener('pointermove',e=>{if(e.pointerType==='mouse'&&drawing){addXY(e.clientX,e.clientY);redrawLasso();}});
-  cv.addEventListener('pointerup',e=>{if(e.pointerType==='mouse')end();});
-  function addXY(cx,cy){
-    const r=cv.getBoundingClientRect(), x=cx-r.left, y=cy-r.top;
-    pts.push([x,y]);
-    const q=map.containerPointToLatLng(L.point(x,y)); lls.push([q.lat,q.lng]);  // converted at once, map cannot move
-  }
-  function redrawLasso(){
-    ctx.clearRect(0,0,cv.width,cv.height); ctx.beginPath();
-    pts.forEach((p,i)=>i?ctx.lineTo(p[0],p[1]):ctx.moveTo(p[0],p[1]));
-    ctx.strokeStyle='#1f6feb'; ctx.lineWidth=4; ctx.stroke();
-  }
-  // The outline is built from as many strokes as you like. Lifting your finger only pauses:
-  // zoom and move the map, press Draw next part, and carry on. Finish area closes the shape.
-  function finishLasso(){
-    arm(false);
-    if(!session) return;
-    if(lls.length<3){ toast('That stroke was too short. Draw again.'); return; }
-    strokes.push(lls.slice()); redrawOut(); updOut();
-  }
-  function startOutline(){
-    if(tapMode) endTap();
-    session=true; strokes=[]; pieces=[]; ml.clearLayers(); startMarker=null; draft=null;
-    outLayer=L.layerGroup().addTo(ml);
-    $('planBtn').disabled=true; $('saveBox').style.display='none'; $('outCtl').style.display='block';
-    updOut(); arm(true);
-  }
-  function redrawOut(){
-    if(!outLayer) return; if(!ml.hasLayer(outLayer)) ml.addLayer(outLayer); outLayer.clearLayers();
-    pieces.forEach(r=>L.polygon(r,{color:'#1f6feb',weight:2,fillOpacity:.1,interactive:false}).addTo(outLayer));
-    strokes.forEach(st=>L.polyline(st,{color:'#1f6feb',weight:4,interactive:false}).addTo(outLayer));
-    for(let i=1;i<strokes.length;i++) L.polyline([strokes[i-1][strokes[i-1].length-1],strokes[i][0]],{color:'#1f6feb',weight:2,dashArray:'2 6',interactive:false}).addTo(outLayer);
-    const all=[].concat.apply([],strokes);
-    if(all.length>1) L.polyline([all[all.length-1],all[0]],{color:'#1f6feb',weight:2,dashArray:'6 8',interactive:false}).addTo(outLayer);
-  }
-  function updOut(){
-    const e=$('outInfo'); if(!e) return;
-    e.textContent='Shape '+(pieces.length+1)+': '+strokes.length+' stroke'+(strokes.length===1?'':'s')+'. Zoom and move the map freely, then press Draw next part to carry on from where you stopped. Finish area joins the end back to the start (dashed line).';
-  }
-  function undoStroke(){ strokes.pop(); redrawOut(); updOut(); }
-  function closePiece(){
-    const all=[].concat.apply([],strokes);
-    if(all.length<8) return false;
-    pieces.push(ENGINE.simplifyPoly(all,90)); strokes=[]; return true;
-  }
-  function newPiece(){
-    if(!closePiece()){ toast('Draw some of the outline first.'); return; }
-    redrawOut(); updOut(); toast('Shape saved. Draw the next separate shape.'); arm(true);
-  }
-  function finishOutline(){
-    if(strokes.length && !closePiece()){ toast('That last bit is too short to make a shape. Undo it or draw more.'); return; }
-    if(!pieces.length){ toast('Draw the outline first.'); return; }
-    const rings=pieces.slice(); session=false; arm(false);
-    $('outCtl').style.display='none'; if(outLayer){ ml.removeLayer(outLayer); outLayer=null; }
-    setDraftArea(rings,rings[0][0]);
-  }
-  function cancelOutline(){
-    session=false; arm(false); strokes=[]; pieces=[];
-    if(outLayer){ ml.removeLayer(outLayer); outLayer=null; }
-    const o=$('outCtl'); if(o) o.style.display='none';
-    const i=$('areaInfo'); if(i) i.textContent=OUT_HELP;
-    nstat('Waiting for an area.');
-  }
-  const OUT_HELP='Draw outline: trace the edge with your finger. Lift to pause, zoom and move the map, then press Draw next part and carry on. Finish area closes the shape. Or use Tap corners. Grey outlines are your other saved areas.';
-  // tap-the-corners mode: the map stays free to pan and zoom between taps
-  let corners=[], tapMode=false, tapLayer=null;
-  function startTap(){
-    if(session) cancelOutline(); arm(false); tapMode=true; corners=[];
-    if(tapLayer) ml.removeLayer(tapLayer);
-    tapLayer=L.layerGroup().addTo(ml);
-    $('tapCtl').style.display='block'; map.on('click',onCorner); drawCorners();
-    nstat('Tap the corners of the area one by one. Move and zoom the map whenever you need to.');
-  }
-  function onCorner(e){ if(!tapMode) return; corners.push([e.latlng.lat,e.latlng.lng]); drawCorners(); }
-  function drawCorners(){
-    if(!tapLayer) return; tapLayer.clearLayers();
-    corners.forEach(c=>L.circleMarker(c,{radius:7,color:'#fff',weight:2,fillColor:'#1f6feb',fillOpacity:1,interactive:false}).addTo(tapLayer));
-    if(corners.length>1) L.polygon(corners,{color:'#1f6feb',weight:3,fillOpacity:.08,interactive:false}).addTo(tapLayer);
-    const n=$('tapN'); if(n) n.textContent=corners.length+' corner'+(corners.length===1?'':'s');
-  }
-  function undoCorner(){ corners.pop(); drawCorners(); }
-  function endTap(){
-    tapMode=false; map.off('click',onCorner);
-    const t=$('tapCtl'); if(t) t.style.display='none';
-    if(tapLayer){ ml.removeLayer(tapLayer); tapLayer=null; }
-  }
-  function finishTap(){
-    if(corners.length<3){nstat('Tap at least 3 corners first.',true);return;}
-    const c=corners.slice(); endTap(); setDraftArea([ENGINE.simplifyPoly(c,90)],c[0]);
-  }
-  let nameInput=null;
-  function nstat(t,err){const s=$('nstatus'); if(s){s.textContent=t; s.className='status'+(err?' err':'');}}
-  function setDraftArea(rings,start){
-    draft={rings:rings,poly:rings[0],start:start,pk:null};
-    ml.clearLayers();
-    rings.forEach(r=>L.polygon(r,{color:'#1f6feb',weight:2,fillOpacity:.06,interactive:false}).addTo(ml));
-    placeStart(start);
-    const a=ENGINE.areaKm2(rings);
-    $('areaInfo').textContent='Area: '+a.toFixed(2)+' km2'+(rings.length>1?' in '+rings.length+' shapes':'')+(a>8?'. Large: the map server may time out. Consider two smaller areas.':'.');
-    $('planBtn').disabled=false;
-    $('saveBox').style.display='none';
-    nstat('Area set. Name it, then press Plan route.');
-  }
-  let startMarker=null;
-  function placeStart(ll){
-    draft.start=ll;
-    if(startMarker) ml.removeLayer(startMarker);
-    startMarker=L.marker(ll,{draggable:true,icon:L.divIcon({className:'',html:'<div class="startpin"></div>',iconSize:[18,18],iconAnchor:[9,9]})}).addTo(ml);
-    startMarker.on('dragend',()=>{const p=startMarker.getLatLng(); draft.start=[p.lat,p.lng]; nstat('Start moved. Press Plan route again.'); $('saveBox').style.display='none';});
-  }
-  async function searchPlace(){
-    const q=$('q').value.trim(); if(!q) return;
-    try{
-      const r=await fetch('https://nominatim.openstreetmap.org/search?format=json&limit=1&q='+encodeURIComponent(q));
-      const j=await r.json();
-      if(!j.length){nstat('Place not found.',true);return;}
-      map.setView([+j[0].lat,+j[0].lon],16);
-    }catch(e){nstat('Search failed: '+e.message,true);}
-  }
-  async function showNew(){
-    session=false; strokes=[]; pieces=[]; outLayer=null; if(tapMode) endTap(); arm(false); leaveWalk(); view='new'; ml.clearLayers(); draft=null; startMarker=null; map.off('click',onTap);
-    try{ await drawSavedOutlines(); }catch(e){}
-    const nm=h('input',{type:'text',id:'aname',placeholder:'Name, e.g. Monday'});
-    const chips=h('div',{class:'chips'},DAYS.slice(0,5).map(d=>h('button',{onclick:()=>{nm.value=d;}},d.slice(0,3))));
-    setPanel(
-      h('div',{class:'row'},h('button',{class:'fixed',onclick:showHome},'< Back'),h('h1',{style:'margin:0'},'New area')),
-      h('h2',null,'1. Name'),nm,chips,
-      h('h2',null,'2. Find the place'),
-      h('div',{class:'row'},h('input',{type:'text',id:'q',placeholder:'Town or postcode',onkeydown:e=>{if(e.key==='Enter')searchPlace();}}),h('button',{class:'fixed',onclick:searchPlace},'Go')),
-      h('h2',null,'3. Mark the area'),
-      h('div',{class:'row'},h('button',{class:'primary',id:'drawBtn',onclick:()=>{ if(!session) startOutline(); else arm(!armed); }},'Draw outline'),h('button',{id:'tapBtn',onclick:startTap},'Tap corners')),
-      h('div',{id:'outCtl',style:'display:none'},h('div',{class:'small',id:'outInfo',style:'margin:4px 0'}),h('div',{class:'row'},h('button',{onclick:undoStroke},'Undo stroke'),h('button',{onclick:newPiece},'New shape'),h('button',{class:'primary',onclick:finishOutline},'Finish area'),h('button',{onclick:cancelOutline},'Cancel'))),
-      h('div',{id:'tapCtl',style:'display:none'},h('div',{class:'row'},h('span',{id:'tapN',class:'fixed small'},'0 corners'),h('button',{onclick:undoCorner},'Undo point'),h('button',{class:'primary',onclick:finishTap},'Finish area'),h('button',{onclick:endTap},'Cancel'))),
-      h('div',{class:'small',id:'areaInfo'},OUT_HELP),
-      h('h2',null,'4. Street types'),
-      h('label',{class:'chk'},h('input',{type:'checkbox',id:'tResi',checked:true}),' Residential and side streets'),
-      h('label',{class:'chk'},h('input',{type:'checkbox',id:'tMain',checked:true}),' Main roads (primary, secondary, tertiary)'),
-      h('label',{class:'chk'},h('input',{type:'checkbox',id:'tServ'}),' Service roads (yards, estates)'),
-      h('label',{class:'chk'},h('input',{type:'checkbox',id:'tFoot'}),' Footpaths and alleys'),
-      h('div',{class:'small',style:'margin-top:6px'},'Start point: drag the green pin after drawing, or '),
-      h('div',{class:'row',style:'margin-top:4px'},h('button',{onclick:startAtMe},'Start at my location')),
-      h('h2',null,'5. Plan'),
-      h('button',{class:'primary',id:'planBtn',style:'width:100%',disabled:true,onclick:planRoute},'Plan route'),
-      h('div',{class:'status',id:'nstatus'},'Waiting for an area.'),
-      h('div',{id:'saveBox',style:'display:none'},h('h2',null,'Result'),h('div',{id:'stats'}),h('button',{class:'primary',style:'width:100%;margin-top:8px',onclick:saveArea},'Save this area')));
-  }
-  function startAtMe(){
-    if(!draft){nstat('Draw the area first.',true);return;}
-    if(!navigator.geolocation){nstat('Location is not available here.',true);return;}
-    navigator.geolocation.getCurrentPosition(p=>{placeStart([p.coords.latitude,p.coords.longitude]); nstat('Start set to your location. Press Plan route.'); $('saveBox').style.display='none';},
-      e=>nstat('Could not get location: '+e.message+'. Drag the green pin instead.',true));
-  }
-  const ENDPOINTS=['https://overpass.openstreetmap.fr/api/interpreter','https://overpass-api.de/api/interpreter','https://overpass.private.coffee/api/interpreter','https://overpass.kumi.systems/api/interpreter','https://maps.mail.ru/osm/tools/overpass/api/interpreter'];
+  // ---------- NEW DAY and ADD ROADS
+  const nstat=t=>{ const e=$('wAddMsg'); if(e) e.textContent=t; };
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-  const _qcache=new Map();
+  const ENDPOINTS=['https://overpass.openstreetmap.fr/api/interpreter','https://overpass-api.de/api/interpreter','https://overpass.private.coffee/api/interpreter','https://overpass.kumi.systems/api/interpreter','https://maps.mail.ru/osm/tools/overpass/api/interpreter'];
   // The free map servers are often overloaded. Ask ALL of them at once (staggered), take the first good answer, cancel the rest, and repeat a few rounds.
   async function fetchOverpass(query){
-    if(_qcache.has(query)) return _qcache.get(query);
     const ROUNDS=4; let lastErr=null;
     for(let round=0;round<ROUNDS;round++){
       if(round>0){ nstat('Map servers are busy ('+(lastErr&&lastErr.message)+'). Asking all of them again, round '+(round+1)+' of '+ROUNDS+'...'); await sleep(2500*round); }
-      else nstat('Fetching streets from OpenStreetMap (asking '+ENDPOINTS.length+' servers)...');
+      else nstat('Fetching roads from OpenStreetMap...');
       const ctls=[]; let failed=0;
       const res=await new Promise(resolve=>{
         ENDPOINTS.forEach((url,i)=>{
@@ -782,84 +604,80 @@ const ENGINE = (function(){
         });
       });
       ctls.forEach(c=>{try{c.abort();}catch(e){}});
-      if(res.ok){ _qcache.set(query,res.ok); return res.ok; }
+      if(res.ok) return res.ok;
     }
-    throw new Error('All '+ENDPOINTS.length+' free map servers are overloaded right now ('+(lastErr&&lastErr.message)+'). Nothing is lost: wait a minute and press Plan route again.');
+    throw new Error('All '+ENDPOINTS.length+' free map servers are busy or found no roads here ('+(lastErr&&lastErr.message)+'). Wait a minute and press Load roads again.');
   }
-  const tick=()=>new Promise(r=>setTimeout(r,25));
-  async function planRoute(){
-    if(!draft||!draft.poly) return;
-    $('planBtn').disabled=true; $('saveBox').style.display='none'; draft.pk=null;
-    try{
-      const opts={resi:$('tResi').checked,main:$('tMain').checked,serv:$('tServ').checked,foot:$('tFoot').checked};
-      nstat('Fetching streets from OpenStreetMap...');
-      const osm=await fetchOverpass(ENGINE.buildQuery(draft.rings,opts));
-      nstat('Building street network ('+osm.elements.length+' roads)...'); await tick();
-      const G=ENGINE.buildGraph(osm,draft.rings);
-      const names=new Set(G.edges.filter(e=>e.req).map(e=>e.name));
-      if(!names.size) throw new Error('No streets found inside the circled area. Try another area or street types.');
-      const streetM=G.edges.reduce((s,e)=>s+(e.req?e.len:0),0);
-      nstat('Linking separate pieces and solving the route...'); await tick();
-      const info=ENGINE.connect(G);
-      const R=ENGINE.planRoute(G,draft.start[0],draft.start[1]);
-      if(!R.ok) throw new Error('Route check failed: used '+R.arcs.length+' of '+R.nArc+' street passes. Please report this area.');
-      draft.pk=ENGINE.pack(G,R); draft.opts=opts; draft.streetM=streetM; draft.nStreets=names.size;
-      draft.totalM=draft.pk.arcs.reduce((s,a)=>s+draft.pk.edges[a>>1][2],0);
-      const segs=draft.pk.edges.map(e=>[[draft.pk.lat[e[0]],draft.pk.lon[e[0]]],[draft.pk.lat[e[1]],draft.pk.lon[e[1]]]]);
-      if(draft.grey) ml.removeLayer(draft.grey);
-      draft.grey=L.polyline(segs,{color:'#1f6feb',weight:2.5,opacity:.8,interactive:false}).addTo(ml);
-      const st=$('stats'); st.replaceChildren();
-      const rows=[['Streets (by name)',String(draft.nStreets)],['Street length (one pass)',fmtKm(streetM)],['Route length (both directions)',fmtKm(draft.totalM)]];
-      if(info.connectorM>0) rows.push(['Extra to link separate pieces',fmtKm(info.connectorM*2)+' (both ways)']);
-      if(info.gaps>0) rows.push(['Straight jumps (no mapped path)',String(info.gaps)]);
-      rows.forEach(r=>st.append(h('div',{class:'stat'},h('span',null,r[0]),h('b',null,r[1]))));
-      $('saveBox').style.display='block';
-      nstat('Done. Route verified: every street pass used exactly once. Save it to keep it.');
-    }catch(e){nstat(e.message,true);}
-    $('planBtn').disabled=false;
+  function showNewDay(){
+    leaveWalk(); view='new'; ml.clearLayers(); faint.clearLayers();
+    setPanel(h('h1',null,'New day'),
+      h('div',{class:'small'},'Pick the day. You then add its roads by tapping them on the map, from anywhere.'),
+      h('div',{class:'row big',style:'margin-top:10px;flex-wrap:wrap'},DAYS.slice(0,5).map(d=>h('button',{onclick:()=>createDay(d)},d))),
+      h('div',{class:'row',style:'margin-top:8px'},h('button',{onclick:()=>{const n=prompt('Name for this day or area'); if(n&&n.trim()) createDay(n.trim());}},'Other name'),h('button',{class:'fixed',onclick:showHome},'Cancel')));
   }
-  async function saveArea(){
-    const name=($('aname').value||'').trim();
-    if(!name){nstat('Give the area a name first (for example Monday).',true);return;}
-    if(!draft||!draft.pk) return;
+  async function createDay(name){
     try{
       const id='a'+Date.now().toString(36)+Math.random().toString(36).slice(2,6);
-      const meta={id:id,name:name,created:new Date().toISOString(),lastWalked:null,poly:draft.rings[0],rings:draft.rings,opts:draft.opts,start:draft.start,
-        totalM:draft.totalM,streetM:draft.streetM,nStreets:draft.nStreets,N:draft.pk.arcs.length,p:0};
-      await dbPut('graphs',Object.assign({id:id},draft.pk));
-      await dbPut('areas',meta);
+      await dbPut('areas',{id:id,name:name,created:new Date().toISOString(),lastWalked:null,doneRoads:[],tickDone:0,tickTotal:0,nRoads:0,v:3});
       try{ if(navigator.storage&&navigator.storage.persist) navigator.storage.persist(); }catch(e){}
-      toast('Saved "'+name+'".');
-      showHome();
-    }catch(e){nstat('Could not save: '+e.message,true);}
+      openWalk(id,true);
+    }catch(e){toast('Could not create: '+e.message,6000);}
   }
 
-  // ---------- WALK (resume, GPS, pause)
+  // ---------- WALK (roads you tick off by hand, GPS dot, flyer counter)
   let wake=null, watchId=null, saveT=null;
-  async function openWalk(id){
+  const ST={und:{color:'#1f6feb',weight:4,opacity:.6},done:{color:'#16a34a',weight:6,opacity:.9},sel:{color:'#e6194b',weight:8,opacity:1}};
+  const CAND={color:'#6b7280',weight:4,opacity:.75,dashArray:'5 6',interactive:false};
+  function segD(a,b,lat,lon){
+    const kx=111320*Math.cos(lat*Math.PI/180), ax=(a[1]-lon)*kx, ay=(a[0]-lat)*110540, bx=(b[1]-lon)*kx, by=(b[0]-lat)*110540;
+    const dx=bx-ax, dy=by-ay, q=dx*dx+dy*dy; let t=q?(-(ax*dx+ay*dy)/q):0; t=Math.max(0,Math.min(1,t));
+    return Math.hypot(ax+t*dx,ay+t*dy);
+  }
+  function nearestRoad(list,lat,lon){
+    let best=null, bd=Infinity;
+    for(const r of list) for(const ln of r.lines) for(let i=0;i<ln.length-1;i++){ const d=segD(ln[i],ln[i+1],lat,lon); if(d<bd){bd=d;best=r;} }
+    return {r:best,d:bd};
+  }
+  const boundsOf=lines=>{ const b=L.latLngBounds([]); lines.forEach(l=>l.forEach(p=>b.extend(p))); return b; };
+  function graphRoads(M,roads){      // roads from an older saved route (kept so nothing is lost)
+    const tmp=new Map();
+    for(let i=0;i<M.N;i++){
+      const nm=M.names[M.nm[i]]||'', un=/^unnamed/i.test(nm), key=un?'e'+M.eid[i]:'n'+M.nm[i];
+      let r=tmp.get(key); if(!r){ r={key:key,name:un?'Unnamed path':nm,len:0,lines:[],seen:new Set(),old:true,ways:[]}; tmp.set(key,r); }
+      r.len+=M.len[i]/2;
+      const e=M.eid[i]; if(!r.seen.has(e)){ r.seen.add(e); r.lines.push([[M.lat[M.from[i]],M.lon[M.from[i]]],[M.lat[M.to[i]],M.lon[M.to[i]]]]); }
+    }
+    tmp.forEach((r,k)=>{ delete r.seen; r.b=boundsOf(r.lines); roads.set(k,r); });
+  }
+  function indexWays(){ W.wayIndex=new Map(); W.roads.forEach(r=>{ if(!r.old) r.ways.forEach(w=>W.wayIndex.set(w,r.key)); }); W._rl=null; }
+  async function openWalk(id,addMode){
     try{
-      const meta=await dbGet('areas',id), g=await dbGet('graphs',id);
-      if(!meta||!g) throw new Error('Saved route not found.');
+      const meta=await dbGet('areas',id); if(!meta) throw new Error('Saved area not found.');
+      let g=null; try{ g=await dbGet('graphs',id); }catch(e){}
+      let rs=null; try{ rs=await dbGet('roads',id); }catch(e){}
       leaveWalk(); view='walk'; ml.clearLayers(); faint.clearLayers();
-      const M=ENGINE.unpack(g);
+      const roads=new Map();
+      if(g) graphRoads(ENGINE.unpack(g),roads);
+      ((rs&&rs.roads)||[]).forEach(r=>roads.set(r.key,{key:r.key,name:r.name,len:r.len,lines:r.lines,ways:r.ways||[],old:false,b:boundsOf(r.lines)}));
       let drops=[]; try{ drops=await dbDropsOf(id); }catch(e){}
-      W={drops:drops,meta:meta,M:M,p:Math.min(meta.p||0,M.N),hist:[],auto:true,startP:Math.min(meta.p||0,M.N),gps:null,gpsDot:null,gpsAcc:null};
-      W.done=L.polyline([],{color:'#9ca3af',weight:3,opacity:.85,interactive:false}).addTo(ml);
-      W.rest=L.polyline([],{color:'#1f6feb',weight:3,opacity:.45,interactive:false}).addTo(ml);
-      W.ahead=L.polyline([],{color:'#e6194b',weight:6,opacity:.9,interactive:false}).addTo(ml);
-      W.pin=L.marker([0,0],{interactive:false,icon:L.divIcon({className:'',html:'<div class="startpin"></div>',iconSize:[18,18],iconAnchor:[9,9]})}).addTo(ml);
+      W={drops:drops,meta:meta,roads:roads,done:new Set((meta.doneRoads||[]).filter(k=>roads.has(k))),sel:null,add:false,cand:new Map(),gps:null,gpsDot:null,gpsAcc:null};
+      W.roadLayer=L.layerGroup().addTo(ml); W.candLayer=L.layerGroup().addTo(ml);
+      roads.forEach(r=>{ r.pl=L.polyline(r.lines,Object.assign({interactive:false,lineCap:'round'},ST.und)).addTo(W.roadLayer); });
       W.dropLayer=L.layerGroup().addTo(ml);
-      drawDrops();
+      indexWays(); drawDrops();
       map.on('click',onTap);
       buildWalkPanel();
-      refresh(true);
-      const ll=nodeLL(W.p<M.N?M.from[W.p]:M.to[M.N-1]);
-      map.setView(ll,17);
+      roads.forEach(r=>styleRoad(r));
+      refresh();
+      const bb=L.latLngBounds([]); roads.forEach(r=>bb.extend(r.b)); if(bb.isValid()) map.fitBounds(bb,pad());
       startGps(); requestWake();
-      toast('Tap the map any time to say where you are.',4500);
+      if(addMode||!roads.size) setAdd(true); else toast('Tap a road on the map, then press Mark done.',4500);
     }catch(e){toast(e.message,6000);}
   }
-  const nodeLL=v=>[W.M.lat[v],W.M.lon[v]];
+  function styleRoad(r){
+    const st=(W.sel===r.key)?ST.sel:(W.done.has(r.key)?ST.done:ST.und);
+    r.pl.setStyle(st); if(W.sel===r.key) r.pl.bringToFront();
+  }
   function leaveWalk(){
     if(!W) return;
     flushSave();
@@ -882,77 +700,151 @@ const ENGINE = (function(){
       h('div',{class:'row'},h('button',{class:'fixed',onclick:showHome},'Pause and exit'),h('b',{style:'text-align:right'},W.meta.name)),
       h('div',{class:'cur',id:'wCur'}),
       h('div',{id:'wLeft',class:'small'}),
-      h('div',{id:'wNext',class:'small',style:'margin-top:4px'}),
+      h('div',{class:'row big',style:'margin-top:8px'},h('button',{class:'primary',id:'wDone',style:'padding:18px',onclick:toggleDone},'Mark done')),
       h('div',{class:'bar',style:'margin-top:10px'},h('i',{id:'wBar',style:'width:0'})),
       h('div',{id:'wProg',class:'small'}),
       h('div',{class:'row big',style:'margin-top:10px'},h('button',{class:'primary',style:'padding:16px',onclick:showCounter},'FLYER COUNTER')),
       h('div',{id:'wFly',class:'small',style:'text-align:center;margin-bottom:6px'}),
-      h('div',{class:'row big'},
-        h('button',{onclick:()=>stepJump(-1)},'< Prev street'),
-        h('button',{class:'primary',onclick:()=>stepJump(1)},'Next street >')),
       h('div',{class:'row'},
-        h('button',{id:'wUndo',onclick:undo},'Undo'),
-        h('button',{id:'wAuto',onclick:()=>{W.auto=!W.auto;refresh();}}, ''),
+        h('button',{id:'wAddBtn',onclick:()=>setAdd(!W.add)},'Add roads'),
+        h('button',{id:'wListBtn',onclick:toggleList},'Roads list'),
         h('button',{onclick:centre},'Centre')),
+      h('div',{id:'wAdd',style:'display:none;margin-top:8px'},
+        h('div',{class:'small',id:'wAddMsg'},'Zoom the map to the streets you want, press Load roads here, then tap each road to add it. Tap an added road again to remove it.'),
+        h('div',{class:'row',style:'margin-top:6px'},h('button',{class:'primary',id:'wLoad',onclick:loadView},'Load roads here'))),
+      h('div',{id:'wList',style:'display:none;max-height:260px;overflow:auto;margin-top:6px'}),
       h('div',{class:'small',id:'wGps',style:'margin-top:6px'}),
-      h('div',{class:'small'},'Your place is saved automatically. Close the tab whenever you like and press Resume next time.'));
+      h('div',{class:'small'},'Ticks and roads are saved automatically. Close the app whenever you like.'));
   }
-  function refresh(rebuild){
-    const M=W.M, p=W.p;
-    const path=[]; const n=M.N;
-    if(rebuild!==false){
-      const d=[], r=[], a=[];
-      const ahEnd=(()=>{let k=p; const lim=M.cum[Math.min(p,n)]+450; while(k<n&&M.cum[k]<lim)k++; return k;})();
-      for(let i=0;i<=p&&i<n;i++) d.push(nodeLL(M.from[i]));
-      if(p>=n&&n>0) d.push(nodeLL(M.to[n-1]));
-      for(let i=p;i<n;i++) r.push(nodeLL(M.from[i]));
-      if(n>0&&p<n) r.push(nodeLL(M.to[n-1]));
-      for(let i=p;i<ahEnd&&i<n;i++) a.push(nodeLL(M.from[i]));
-      if(ahEnd>p&&ahEnd<=n) a.push(nodeLL(M.to[ahEnd-1]));
-      W.done.setLatLngs(d); W.rest.setLatLngs(r); W.ahead.setLatLngs(a);
-      W.pin.setLatLng(p<n?nodeLL(M.from[p]):nodeLL(M.to[n-1]));
-    }
-    const fin=p>=n;
-    const si=ENGINE.stepIdx(M,p), se=ENGINE.stepEnd(M,si);
-    if(fin){ $('wCur').textContent='Area finished!'; $('wLeft').textContent='Every street has been walked both ways. Use Start over on the home screen to repeat it.'; $('wNext').textContent=''; }
-    else{
-      $('wCur').textContent=M.names[M.nm[p]];
-      $('wLeft').textContent=Math.round(M.cum[se]-M.cum[p])+' m left on this street';
-      const nx=[]; let k=se; for(let c=0;c<3&&k<n;c++){const s2=ENGINE.stepIdx(M,k), e2=ENGINE.stepEnd(M,s2); nx.push(M.names[M.nm[k]]+' ('+Math.round(M.cum[e2]-M.cum[k])+' m)'); k=e2;}
-      $('wNext').textContent=nx.length?'Next: '+nx.join(', then '):'Last street.';
-    }
-    const done=M.cum[Math.min(p,n)], tot=M.cum[n];
-    $('wBar').style.width=(tot?100*done/tot:0)+'%';
-    const sess=done-M.cum[Math.min(W.startP,n)];
-    $('wProg').textContent=Math.round(100*done/Math.max(1,tot))+'% done. '+fmtKm(tot-done)+' to go. This session: '+fmtKm(Math.max(0,sess))+'.';
-    $('wUndo').disabled=!W.hist.length;
+  const roadLine=r=>r.name+' ('+Math.round(r.len)+' m)';
+  function refresh(){
+    if(!W) return;
+    const r=W.sel?W.roads.get(W.sel):null;
+    $('wCur').textContent=r?r.name:(W.roads.size?'Tap a road on the map':'No roads yet');
+    $('wLeft').textContent=r?(Math.round(r.len)+' m long. '+(W.done.has(r.key)?'Marked done.':'Not done yet.')):(W.roads.size?'Or open the roads list.':'Press Add roads to start.');
+    const btn=$('wDone'); btn.disabled=!r; btn.textContent=r?(W.done.has(r.key)?'Undo done':'Mark done'):'Mark done';
+    let dm=0, tot=0; W.roads.forEach(x=>{tot+=x.len; if(W.done.has(x.key)) dm+=x.len;});
+    $('wBar').style.width=(tot?100*dm/tot:0)+'%';
+    $('wProg').textContent=W.roads.size?(W.done.size+' of '+W.roads.size+' roads done. '+Math.round(100*dm/Math.max(1,tot))+'%. '+fmtKm(tot-dm)+' of road to go.'):'';
     const tkk=dayKey(new Date().toISOString()); $('wFly').textContent='Flyers: '+W.drops.length+' total, '+W.drops.filter(d=>dayKey(d.t)===tkk).length+' today';
-    $('wAuto').textContent='Auto-track: '+(W.auto?'ON':'OFF');
+    if($('wList')&&$('wList').style.display!=='none') buildList();
     gpsInfo();
   }
-  function setP(np,manual){
-    np=Math.max(0,Math.min(W.M.N,np)); if(np===W.p) return;
-    if(manual){W.hist.push(W.p); if(W.hist.length>60)W.hist.shift();}
-    W.p=np; refresh(); scheduleSave();
+  function select(key,zoom){
+    const old=W.sel; W.sel=key;
+    if(old&&W.roads.get(old)) styleRoad(W.roads.get(old));
+    const r=W.roads.get(key); if(r){ styleRoad(r); if(zoom&&r.b.isValid()) map.fitBounds(r.b,{padding:[40,40],maxZoom:18}); }
+    refresh();
   }
-  function stepJump(dir){
-    const M=W.M, si=ENGINE.stepIdx(M,W.p);
-    if(dir>0) setP(ENGINE.stepEnd(M,si),true);
-    else setP(W.p>M.stepStart[si]?M.stepStart[si]:M.stepStart[Math.max(0,si-1)],true);
+  function toggleDone(){
+    if(!W||!W.sel) return;
+    if(W.done.has(W.sel)) W.done.delete(W.sel); else W.done.add(W.sel);
+    styleRoad(W.roads.get(W.sel)); refresh(); scheduleSave(); flushSave();
   }
-  function undo(){ if(W.hist.length){W.p=W.hist.pop(); refresh(); scheduleSave();} }
+  function buildList(){
+    const el=$('wList'); el.replaceChildren();
+    if(!W.roads.size){ el.append(h('div',{class:'small'},'No roads yet.')); return; }
+    [...W.roads.values()].sort((a,b)=>a.name.localeCompare(b.name)).forEach(r=>{
+      const d=W.done.has(r.key);
+      el.append(h('div',{style:'display:flex;align-items:center;gap:10px;padding:10px 4px;border-bottom:1px solid #d5d9e0;font-size:16px;cursor:pointer',onclick:()=>{select(r.key,true);}},
+        h('i',{style:'width:14px;height:14px;border-radius:50%;flex:none;background:'+(d?'#16a34a':'#9ca3af')}),h('span',{style:'flex:1;'+(W.sel===r.key?'font-weight:800':'')},roadLine(r)),h('b',null,d?'done':'')));
+    });
+  }
+  function toggleList(){ const el=$('wList'); if(el.style.display==='none'){ buildList(); el.style.display='block'; } else el.style.display='none'; }
   function centre(){
-    if(W.gps) map.setView([W.gps.lat,W.gps.lon],Math.max(map.getZoom(),17)); else map.setView(W.pin.getLatLng(),Math.max(map.getZoom(),17));
+    if(W.gps) map.setView([W.gps.lat,W.gps.lon],Math.max(map.getZoom(),17));
+    else { const bb=L.latLngBounds([]); W.roads.forEach(r=>bb.extend(r.b)); if(bb.isValid()) map.fitBounds(bb,pad()); }
   }
+  // ----- adding roads
+  function setAdd(on){
+    W.add=on; $('wAdd').style.display=on?'block':'none'; $('wAddBtn').textContent=on?'Stop adding':'Add roads';
+    if(!on){ W.candLayer.clearLayers(); W.cand.clear(); }
+    else toast('Zoom to street level, press Load roads here, then tap roads to add them.',5000);
+  }
+  function groupStreets(osm){
+    const ways=osm.elements.filter(e=>e.type==='way'&&e.geometry&&e.nodes&&e.geometry.length>1);
+    const par=ways.map((_,i)=>i); const find=i=>{while(par[i]!==i){par[i]=par[par[i]];i=par[i];}return i;};
+    const seen=new Map();
+    ways.forEach((w,i)=>{ const nm=(w.tags&&(w.tags.name||w.tags.ref))||''; if(!nm) return;
+      w.nodes.forEach(n=>{ const k=nm+'|'+n, j=seen.get(k); if(j===undefined) seen.set(k,i); else par[find(i)]=find(j); }); });
+    const groups=new Map();
+    ways.forEach((w,i)=>{ const g=find(i); let s=groups.get(g); const nm=(w.tags&&(w.tags.name||w.tags.ref))||'Unnamed road';
+      if(!s){ s={name:nm,ways:[],lines:[],len:0}; groups.set(g,s); }
+      s.ways.push(w.id); const ln=w.geometry.map(p=>[p.lat,p.lon]); s.lines.push(ln);
+      for(let q=0;q<ln.length-1;q++) s.len+=ENGINE.mdist(ln[q][0],ln[q][1],ln[q+1][0],ln[q+1][1]); });
+    return [...groups.values()].map(s=>{ s.key='w'+Math.min.apply(null,s.ways); s.b=boundsOf(s.lines); return s; });
+  }
+  async function loadView(){
+    if(!W) return;
+    if(map.getZoom()<15){ nstat('Zoom in a bit more, to street level, then press Load roads here.'); return; }
+    const b=map.getBounds(), btn=$('wLoad'); btn.disabled=true;
+    const q='[out:json][timeout:60];way["highway"~"^(residential|living_street|unclassified|road|primary|secondary|tertiary)$"]["access"!~"^(private|no)$"]["footway"!~"^(sidewalk|crossing)$"]('+b.getSouth().toFixed(6)+','+b.getWest().toFixed(6)+','+b.getNorth().toFixed(6)+','+b.getEast().toFixed(6)+');out geom;';
+    try{
+      const osm=await fetchOverpass(q); if(!W) return;
+      const st=groupStreets(osm); let n=0;
+      st.forEach(s=>{ if(!W.cand.has(s.key)){ W.cand.set(s.key,s); n++; } });
+      restyleCands(); nstat(n+' roads loaded. Tap a road to add it. Tap an added road to remove it.');
+    }catch(e){ nstat(e.message); }
+    btn.disabled=false;
+  }
+  function restyleCands(){
+    W.cand.forEach(c=>{
+      const inA=c.ways.every(w=>W.wayIndex.has(w));
+      if(inA){ if(c.pl){ W.candLayer.removeLayer(c.pl); c.pl=null; } }
+      else if(!c.pl){ c.pl=L.polyline(c.lines,CAND).addTo(W.candLayer); }
+    });
+  }
+  function putRoad(r){
+    const old=W.roads.get(r.key); if(old&&old.pl) W.roadLayer.removeLayer(old.pl);
+    r.b=boundsOf(r.lines); r.pl=L.polyline(r.lines,Object.assign({interactive:false,lineCap:'round'},ST.und)).addTo(W.roadLayer);
+    W.roads.set(r.key,r); styleRoad(r);
+  }
+  function delRoad(key){
+    const r=W.roads.get(key); if(!r) return; if(r.pl) W.roadLayer.removeLayer(r.pl);
+    W.roads.delete(key); W.done.delete(key); if(W.sel===key) W.sel=null;
+  }
+  function addStreet(c){
+    const keys=new Set(); c.ways.forEach(w=>{ if(W.wayIndex.has(w)) keys.add(W.wayIndex.get(w)); });
+    if(!keys.size) putRoad({key:c.key,name:c.name,len:c.len,lines:c.lines.slice(),ways:c.ways.slice(),old:false});
+    else {
+      const ks=[...keys], base=W.roads.get(ks[0]);
+      const have=new Set(base.ways);
+      const nr={key:base.key,name:base.name,len:base.len,lines:base.lines.slice(),ways:base.ways.slice(),old:false};
+      const mergeIn=(ways,lines,len)=>{ ways.forEach((w,i)=>{ if(!have.has(w)){ have.add(w); nr.ways.push(w); nr.lines.push(lines[i]); } }); };
+      mergeIn(c.ways,c.lines);
+      ks.slice(1).forEach(k=>{ const o=W.roads.get(k); mergeIn(o.ways,o.lines); delRoad(k); });
+      nr.len=0; nr.lines.forEach(ln=>{ for(let q=0;q<ln.length-1;q++) nr.len+=ENGINE.mdist(ln[q][0],ln[q][1],ln[q+1][0],ln[q+1][1]); });
+      putRoad(nr);
+    }
+    indexWays(); restyleCands(); roadsChanged();
+  }
+  function onAddTap(e){
+    const lat=e.latlng.lat, lon=e.latlng.lng;
+    const mpp=156543*Math.cos(lat*Math.PI/180)/Math.pow(2,map.getZoom()), tol=Math.max(12,Math.min(120,30*mpp));
+    const cands=[...W.cand.values()].map(c=>({r:c,lines:c.lines,key:c.key}));
+    const hit=nearestRoad(cands.map(x=>({lines:x.lines,c:x.r})),lat,lon);
+    // also allow tapping an already-added road (to remove it)
+    const added=nearestRoad(W._rl||(W._rl=[...W.roads.values()]),lat,lon);
+    if(added.r&&added.d<=tol&&(!hit.r||added.d<=hit.d)){
+      if(added.r.old){ toast('That road is from an older saved route and cannot be removed here.'); return; }
+      const nm=added.r.name; delRoad(added.r.key); indexWays(); restyleCands(); roadsChanged(); refresh(); toast('Removed '+nm+'.'); return;
+    }
+    if(!hit.r||hit.d>tol){ toast(W.cand.size?'No road there. Tap closer to a dashed road.':'Press Load roads here first.'); return; }
+    const c=hit.r.c; addStreet(c); refresh(); toast('Added '+c.name+'.');
+  }
+  function roadsChanged(){ W._dirty=true; W._roadsDirty=true; scheduleSave(); flushSave(); }
+  // Tap on the map: pick the nearest road (within about 35 screen pixels).
   function onTap(e){
     if(!W) return;
-    if(armed) return;
-    const j=ENGINE.nearestArc(W.M,W.p,e.latlng.lat,e.latlng.lng,80);
-    if(j<0){toast('No route near there. Tap closer to a street on the route.');return;}
-    setP(j,true); toast('Position set: '+W.M.names[W.M.nm[j]]);
+    if(W.add){ onAddTap(e); return; }
+    const lat=e.latlng.lat, lon=e.latlng.lng;
+    const mpp=156543*Math.cos(lat*Math.PI/180)/Math.pow(2,map.getZoom()), tol=Math.max(15,Math.min(200,35*mpp));
+    const x=nearestRoad(W._rl||(W._rl=[...W.roads.values()]),lat,lon);
+    if(!x.r||x.d>tol){ toast(W.roads.size?'No road there. Tap closer to a blue road.':'No roads yet. Press Add roads.'); return; }
+    select(x.r.key,false);
   }
   function startGps(){
-    if(!navigator.geolocation){$('wGps').textContent='GPS not available here. Use tap-to-set and the street buttons.';return;}
+    if(!navigator.geolocation){$('wGps').textContent='GPS not available here.';return;}
     watchId=navigator.geolocation.watchPosition(pos=>{
       if(!W) return;
       const c=pos.coords; W.gps={lat:c.latitude,lon:c.longitude,acc:c.accuracy,ts:Date.now()};
@@ -960,33 +852,28 @@ const ENGINE = (function(){
         W.gpsDot=L.marker([c.latitude,c.longitude],{interactive:false,icon:L.divIcon({className:'',html:'<div class="gpsdot"></div>',iconSize:[16,16],iconAnchor:[8,8]})}).addTo(ml);
         W.gpsAcc=L.circle([c.latitude,c.longitude],{radius:c.accuracy,color:'#1f6feb',weight:1,fillOpacity:.08,interactive:false}).addTo(ml);
       } else {W.gpsDot.setLatLng([c.latitude,c.longitude]); W.gpsAcc.setLatLng([c.latitude,c.longitude]); W.gpsAcc.setRadius(c.accuracy);}
-      if(W.auto && c.accuracy<=50){
-        let np=ENGINE.advance(W.M,W.p,c.latitude,c.longitude,c.accuracy);
-        if(np===W.p){
-          const cand=ENGINE.skipCandidate(W.M,W.p,c.latitude,c.longitude,c.accuracy);
-          if(cand>=0){ if(W.cand!=null&&Math.abs(W.cand-cand)<=2){np=cand;W.cand=null;} else W.cand=cand; } else W.cand=null;
-        } else W.cand=null;
-        if(np!==W.p){W.p=np; refresh(); scheduleSave(); return;}
-      }
       gpsInfo();
-    },err=>{ const e=$('wGps'); if(e) e.textContent='GPS: '+err.message+'. You can still tap the map or use the street buttons.'; },
+    },err=>{ const e=$('wGps'); if(e) e.textContent='GPS: '+err.message+'.'; },
     {enableHighAccuracy:true,maximumAge:2000,timeout:20000});
   }
   function gpsInfo(){
     const e=$('wGps'); if(!e||!W) return;
-    if(!W.gps){e.textContent='Waiting for GPS...'; return;}
-    const M=W.M, p=Math.min(W.p,M.N-1), v=W.p<M.N?M.from[p]:M.to[M.N-1];
-    const d=ENGINE.mdist(W.gps.lat,W.gps.lon,M.lat[v],M.lon[v]);
-    e.textContent='GPS accuracy '+Math.round(W.gps.acc)+' m. You are '+(d>=1000?(d/1000).toFixed(1)+' km':Math.round(d)+' m')+' from the resume point (green pin).';
+    e.textContent=W.gps?('GPS accuracy '+Math.round(W.gps.acc)+' m.'):'Waiting for GPS...';
   }
   function scheduleSave(){ clearTimeout(saveT); saveT=setTimeout(flushSave,600); W&&(W._dirty=true); }
-  let lastMeta=null;
   function flushSave(){
     clearTimeout(saveT); saveT=null;
     if(!W||!W._dirty) return;
-    W._dirty=false;
-    W.meta.p=W.p; W.meta.lastWalked=new Date().toISOString();
-    dbPut('areas',W.meta).catch(e=>toast('Could not save progress: '+e.message,6000));
+    const w=W; w._dirty=false;
+    let dm=0, tot=0; const bb=L.latLngBounds([]);
+    w.roads.forEach(x=>{ tot+=x.len; bb.extend(x.b); if(w.done.has(x.key)) dm+=x.len; });
+    w.meta.doneRoads=[...w.done]; w.meta.tickDone=dm; w.meta.tickTotal=tot; w.meta.nRoads=w.roads.size; w.meta.lastWalked=new Date().toISOString();
+    if(bb.isValid()) w.meta.bbox=[[bb.getSouth(),bb.getWest()],[bb.getNorth(),bb.getEast()]];
+    dbPut('areas',w.meta).catch(e=>toast('Could not save progress: '+e.message,6000));
+    if(w._roadsDirty){ w._roadsDirty=false;
+      const arr=[...w.roads.values()].filter(x=>!x.old).map(x=>({key:x.key,name:x.name,len:x.len,ways:x.ways,lines:x.lines}));
+      dbPut('roads',{id:w.meta.id,roads:arr}).catch(e=>toast('Could not save roads: '+e.message,6000));
+    }
   }
 
   // ---------- FLYER COUNTER
@@ -1059,7 +946,7 @@ const ENGINE = (function(){
     beep(); try{ if(navigator.vibrate) navigator.vibrate(40); }catch(e){}
     const c=$('counter'); c.classList.add('flash'); setTimeout(()=>c.classList.remove('flash'),130);
     const g=W.gps&&now-W.gps.ts<30000?W.gps:null;
-    const d={areaId:W.meta.id,t:new Date().toISOString(),lat:g?+g.lat.toFixed(6):null,lon:g?+g.lon.toFixed(6):null,acc:g?Math.round(g.acc):null,p:W.p};
+    const d={areaId:W.meta.id,t:new Date().toISOString(),lat:g?+g.lat.toFixed(6):null,lon:g?+g.lon.toFixed(6):null,acc:g?Math.round(g.acc):null,p:0};
     W.drops.push(d);
     placeDrop(d);
     renderCounter();
@@ -1075,11 +962,8 @@ const ENGINE = (function(){
   function streetOf(d){
     if(d.lat==null) return 'No GPS pin';
     if(d._st) return d._st;
-    const M=W.M; let best=-1, bd=Infinity;
-    const scan=(a,b)=>{ for(let j=a;j<b;j++){ const x=ENGINE.segDist(M,j,d.lat,d.lon); if(x<bd){bd=x;best=j;} } };
-    const p=Math.max(0,Math.min(M.N-1,d.p||0)); scan(Math.max(0,p-250),Math.min(M.N,p+250));
-    if(bd>35) scan(0,M.N);
-    const r=(best>=0&&bd<=60)?M.names[M.nm[best]]:'Not near a street';
+    const x=nearestRoad(W._rl||(W._rl=[...W.roads.values()]),d.lat,d.lon);
+    const r=(x.r&&x.d<=60)?x.r.name:'Not near a street';
     Object.defineProperty(d,'_st',{value:r,enumerable:false,writable:true}); return r;
   }
   function showHistory(){
