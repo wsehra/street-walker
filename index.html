@@ -63,6 +63,8 @@ label.chk{display:block;margin:4px 0}
 #cHist .day{display:flex;align-items:center;gap:10px;padding:10px 4px;border-bottom:1px solid #26324a;font-size:17px}
 #cHist .day i{width:14px;height:14px;border-radius:50%;flex:none}
 #cHist .day span{flex:1}
+#cHist .st{display:flex;gap:10px;padding:6px 4px 6px 28px;border-bottom:1px solid #1b2538;font-size:15px;opacity:.9}
+#cHist .st span{flex:1}
 #cHist .day b{font-size:20px}
 @media (max-width:700px){
  #app{flex-direction:column-reverse}
@@ -392,7 +394,7 @@ const ENGINE = (function(){
 
 <script>
 (function(){
-  const APP_VERSION='10';
+  const APP_VERSION='11';
   // self-update: if the server has a newer copy than the one this phone cached, load it
   try{
     fetch('index.html?_='+Date.now(),{cache:'no-store'}).then(r=>r.text()).then(t=>{
@@ -1049,19 +1051,34 @@ const ENGINE = (function(){
     const d=W.drops.pop(); try{ await d._saving; if(d.id!=null) await dbDel('drops',d.id); }catch(e){}
     drawDrops(); renderCounter(); toast('Removed the last count.');
   }
+  // Which street was this flyer dropped on? Nearest street piece to the GPS pin (searches near the route position first).
+  function streetOf(d){
+    if(d.lat==null) return 'No GPS pin';
+    if(d._st) return d._st;
+    const M=W.M; let best=-1, bd=Infinity;
+    const scan=(a,b)=>{ for(let j=a;j<b;j++){ const x=ENGINE.segDist(M,j,d.lat,d.lon); if(x<bd){bd=x;best=j;} } };
+    const p=Math.max(0,Math.min(M.N-1,d.p||0)); scan(Math.max(0,p-250),Math.min(M.N,p+250));
+    if(bd>35) scan(0,M.N);
+    const r=(best>=0&&bd<=60)?M.names[M.nm[best]]:'Not near a street';
+    Object.defineProperty(d,'_st',{value:r,enumerable:false,writable:true}); return r;
+  }
   function showHistory(){
     const hst=$('cHist'); hst.replaceChildren();
     const st=dayStats(W.drops).reverse();
     const kids=[h('div',{class:'row'},h('button',{onclick:()=>{hst.style.display='none';}},'< Back'),h('button',{onclick:csvDrops},'Download CSV')),
       h('div',{style:'font-size:22px;font-weight:800;margin:10px 4px'},W.meta.name+': '+W.drops.length+' flyers')]
-      .concat(st.length?st.map(x=>h('div',{class:'day'},h('i',{style:'background:'+x.color}),h('span',null,dayLabel(x.key)),h('b',null,x.n))):[h('div',{style:'padding:10px;opacity:.8'},'No flyers counted yet.')])
+      .concat(st.length?[].concat(...st.map(x=>{
+        const by=new Map(); W.drops.forEach(d=>{ if(dayKey(d.t)!==x.key) return; const nm=streetOf(d); by.set(nm,(by.get(nm)||0)+1); });
+        const rows=[...by.entries()].sort((a,b)=>b[1]-a[1]).map(e=>h('div',{class:'st'},h('span',null,e[0]),h('b',null,e[1])));
+        return [h('div',{class:'day'},h('i',{style:'background:'+x.color}),h('span',null,dayLabel(x.key)),h('b',null,x.n))].concat(rows);
+      })):[h('div',{style:'padding:10px;opacity:.8'},'No flyers counted yet.')])
       .concat([h('div',{style:'padding:10px 4px;font-size:13px;opacity:.7'},'The dots on the map use the same colour for each day.')]);
     kids.forEach(k=>hst.append(k));
     hst.style.display='block';
   }
   function csvDrops(){
-    const rows=['date,time,latitude,longitude,gps_accuracy_m,route_position'];
-    W.drops.forEach(d=>{const dt=new Date(d.t); rows.push([dayKey(d.t),dt.toLocaleTimeString('en-GB',{timeZone:'Europe/London'}),d.lat==null?'':d.lat,d.lon==null?'':d.lon,d.acc==null?'':d.acc,d.p].join(','));});
+    const rows=['date,time,street,latitude,longitude,gps_accuracy_m,route_position'];
+    W.drops.forEach(d=>{const dt=new Date(d.t); rows.push([dayKey(d.t),dt.toLocaleTimeString('en-GB',{timeZone:'Europe/London'}),'"'+streetOf(d).replace(/"/g,'')+'"',d.lat==null?'':d.lat,d.lon==null?'':d.lon,d.acc==null?'':d.acc,d.p].join(','));});
     download('flyers-'+W.meta.name.replace(/[^A-Za-z0-9 _-]/g,'')+'.csv',rows.join('\n'),'text/csv');
   }
 
